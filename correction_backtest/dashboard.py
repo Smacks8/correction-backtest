@@ -1,0 +1,819 @@
+"""
+Streamlit Dashboard — web UI for monitoring, backtesting, paper trading, and live trading.
+
+Run with: streamlit run correction_backtest/dashboard.py
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import streamlit as st
+import pandas as pd
+import numpy as np
+
+# Ensure package is importable
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from correction_backtest.data import fetch_ohlcv, get_live_quote, clean_symbol
+from correction_backtest.detector import DetectorConfig, detect_corrections, CorrectionType
+from correction_backtest.entry_zone import signal_to_entry_zone, find_active_entry_zones, EntryZone
+from correction_backtest.backtest import BacktestConfig, run_backtest
+from correction_backtest.paper_trader import PaperTrader
+from correction_backtest.monitor import LiveMonitor, MonitorConfig
+from correction_backtest.universe import NIFTY50, NIFTY50_SECTORS, get_all_sectors
+from correction_backtest.indicators import ema
+
+
+# ── Page Config ────────────────────────────────────────────────────────────
+
+st.set_page_config(
+    page_title="Correction Backtest — Indian Market",
+    page_icon="📊",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+
+# ── Session State Init ─────────────────────────────────────────────────────
+
+if "paper_trader" not in st.session_state:
+    st.session_state.paper_trader = PaperTrader(capital=100_000)
+
+if "monitor" not in st.session_state:
+    st.session_state.monitor = None
+
+if "scan_results" not in st.session_state:
+    st.session_state.scan_results = None
+
+
+# ── Sidebar ─────────────────────────────────────────────────────────────────
+
+st.sidebar.title("Correction Backtest")
+st.sidebar.caption("Indian Market (NSE)")
+
+page = st.sidebar.radio(
+    "Navigate",
+    ["Scanner", "Backtest", "Paper Trading", "Live Monitor", "Settings"],
+    index=0,
+)
+
+st.sidebar.markdown("---")
+st.sidebar.markdown("**Quick Stats**")
+portfolio = st.session_state.paper_trader.get_portfolio()
+st.sidebar.metric("Portfolio Value", f"₹{portfolio.total_value:,.0f}", f"{portfolio.total_pnl_pct:+.1f}%")
+st.sidebar.metric("Open Positions", len(portfolio.positions))
+st.sidebar.metric("Cash Available", f"₹{portfolio.cash:,.0f}")
+
+
+# ── Helper Functions ────────────────────────────────────────────────────────
+
+def get_detector_config() -> DetectorConfig:
+    """Build detector config from session state settings."""
+    return DetectorConfig(
+        min_rally_pct=st.session_state.get("min_rally_pct", 15.0),
+        min_correction_pct=st.session_state.get("min_correction_pct", 8.0),
+        fib_retrace_min=st.session_state.get("fib_min", 0.30),
+        fib_retrace_max=st.session_state.get("fib_max", 0.65),
+        base_range_pct=st.session_state.get("base_range_pct", 7.0),
+    )
+
+
+def plot_candlestick_with_zones(df: pd.DataFrame, zones: list[EntryZone], symbol: str):
+    """Plot price chart with entry zones marked."""
+    import plotly.graph_objects as go
+
+    fig = go.Figure()
+
+    # Candlestick
+    fig.add_trace(go.Candlestick(
+        x=df["Date"],
+        open=df["Open"],
+        high=df["High"],
+        low=df["Low"],
+        close=df["Close"],
+        name=symbol,
+        increasing_line_color="#26a69a",
+        decreasing_line_color="#ef5350",
+    ))
+
+    # EMA
+    if "EMA" in df.columns:
+        fig.add_trace(go.Scatter(
+            x=df["Date"], y=df["EMA"],
+            mode="lines", name="20 EMA",
+            line=dict(color="orange", width=1),
+        ))
+
+    # Entry zones
+    for zone in zones:
+        color = "rgba(76, 175, 80, 0.15)" if zone.signal_strength == "Strong" else "rgba(33, 150, 243, 0.15)"
+        border_color = "#4CAF50" if zone.signal_strength == "Strong" else "#2196F3"
+
+        # Entry zone band
+        fig.add_hrect(
+            y0=zone.entry_low, y1=zone.entry_high,
+            fillcolor=color,
+            line=dict(color=border_color, width=1, dash="dash"),
+            annotation_text=f"Entry Zone",
+            annotation_position="top left",
+        )
+
+        # Stop loss line
+        fig.add_hline(
+            y=zone.stop_loss,
+            line_color="#F44336", line_dash="dot", line_width=1,
+            annotation_text=f"SL: ₹{zone.stop_loss:,.0f}",
+            annotation_position="bottom right",
+        )
+
+        # Target lines
+        for label, target, tcolor in [
+            ("T1", zone.target_1r, "#4CAF50"),
+            ("T2", zone.target_2r, "#2196F3"),
+            ("T3", zone.target_3r, "#9C27B0"),
+        ]:
+            fig.add_hline(
+                y=target,
+                line_color=tcolor, line_dash="dot", line_width=1,
+                annotation_text=f"{label}: ₹{target:,.0f}",
+                annotation_position="top right",
+            )
+
+    fig.update_layout(
+        title=f"{symbol} — Correction Analysis",
+        yaxis_title="Price (₹)",
+        xaxis_rangeslider_visible=False,
+        height=500,
+        template="plotly_dark",
+    )
+
+    return fig
+
+
+def plot_backtest_results(df: pd.DataFrame, result, symbol: str):
+    """Plot backtest results with trades."""
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    fig = make_subplots(
+        rows=3, cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.05,
+        row_heights=[0.5, 0.2, 0.3],
+        subplot_titles=[f"{symbol} Price + Trades", "Volume", "Equity Curve"],
+    )
+
+    # Price
+    fig.add_trace(go.Candlestick(
+        x=df["Date"], open=df["Open"], high=df["High"],
+        low=df["Low"], close=df["Close"], name=symbol,
+        increasing_line_color="#26a69a", decreasing_line_color="#ef5350",
+    ), row=1, col=1)
+
+    # Trade markers
+    for trade in result.trades:
+        color = "#4CAF50" if trade.outcome == "win" else "#F44336"
+        if trade.signal.bar_index < len(df):
+            fig.add_trace(go.Scatter(
+                x=[df.at[trade.signal.bar_index, "Date"]],
+                y=[trade.entry_price],
+                mode="markers",
+                marker=dict(symbol="triangle-up", size=10, color=color),
+                name=f"{'Win' if trade.outcome == 'win' else 'Loss'} Entry",
+                showlegend=False,
+            ), row=1, col=1)
+
+    # Volume
+    colors = ["#26a69a" if c >= o else "#ef5350" for c, o in zip(df["Close"], df["Open"])]
+    fig.add_trace(go.Bar(
+        x=df["Date"], y=df["Volume"], marker_color=colors, name="Volume",
+        showlegend=False,
+    ), row=2, col=1)
+
+    # Equity
+    if not result.equity_curve.empty:
+        fig.add_trace(go.Scatter(
+            y=result.equity_curve.values,
+            mode="lines", fill="tozeroy",
+            line=dict(color="#9C27B0"), name="Equity",
+        ), row=3, col=1)
+
+    fig.update_layout(
+        height=800, template="plotly_dark",
+        xaxis_rangeslider_visible=False,
+    )
+
+    return fig
+
+
+# ── PAGES ──────────────────────────────────────────────────────────────────
+
+def page_scanner():
+    st.header("Correction Scanner")
+    st.caption("Scan NIFTY 50 stocks for active correction entry zones")
+
+    col1, col2, col3 = st.columns([2, 1, 1])
+
+    with col1:
+        scan_scope = st.selectbox(
+            "Scan Scope",
+            ["NIFTY 50 (All)", "Custom Symbols"] + [f"Sector: {s}" for s in get_all_sectors()],
+        )
+
+    with col2:
+        lookback = st.selectbox("Lookback Period", ["1 Year", "2 Years", "3 Years", "6 Months"], index=0)
+        lookback_map = {"6 Months": 180, "1 Year": 365, "2 Years": 730, "3 Years": 1095}
+        lookback_days = lookback_map[lookback]
+
+    with col3:
+        signal_filter = st.selectbox("Signal Filter", ["All", "Price-Wise Only", "Time-Wise Only", "Strong Only"])
+
+    # Custom symbols input
+    custom_symbols = []
+    if scan_scope == "Custom Symbols":
+        custom_input = st.text_input("Enter symbols (comma-separated)", "RELIANCE, TCS, INFY, HDFCBANK")
+        custom_symbols = [s.strip().upper() for s in custom_input.split(",") if s.strip()]
+
+    if st.button("Scan Now", type="primary", use_container_width=True):
+        # Determine watchlist
+        if scan_scope == "NIFTY 50 (All)":
+            watchlist = NIFTY50
+        elif scan_scope == "Custom Symbols":
+            watchlist = custom_symbols
+        else:
+            sector = scan_scope.replace("Sector: ", "")
+            watchlist = NIFTY50_SECTORS.get(sector, [])
+
+        if not watchlist:
+            st.warning("No symbols to scan.")
+            return
+
+        cfg = get_detector_config()
+        progress = st.progress(0, text="Scanning...")
+        results = []
+
+        for i, symbol in enumerate(watchlist):
+            progress.progress((i + 1) / len(watchlist), text=f"Scanning {symbol}...")
+            try:
+                start_date = (pd.Timestamp.now() - pd.Timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+                df = fetch_ohlcv(symbol, start=start_date)
+                signals = detect_corrections(df, cfg)
+
+                if signals:
+                    zones = [signal_to_entry_zone(s, df, symbol) for s in signals]
+                    active = find_active_entry_zones(df, signals, symbol, lookback_bars=15)
+
+                    # Apply filter
+                    if signal_filter == "Price-Wise Only":
+                        active = [z for z in active if z.correction_type == CorrectionType.PRICE_WISE]
+                        zones = [z for z in zones if z.correction_type == CorrectionType.PRICE_WISE]
+                    elif signal_filter == "Time-Wise Only":
+                        active = [z for z in active if z.correction_type == CorrectionType.TIME_WISE]
+                        zones = [z for z in zones if z.correction_type == CorrectionType.TIME_WISE]
+                    elif signal_filter == "Strong Only":
+                        active = [z for z in active if z.signal_strength == "Strong"]
+
+                    results.append({
+                        "symbol": symbol,
+                        "df": df,
+                        "signals": signals,
+                        "zones": zones,
+                        "active_zones": active,
+                        "total_signals": len(signals),
+                        "active_count": len(active),
+                    })
+            except Exception as e:
+                pass  # skip failed symbols
+
+        progress.empty()
+        st.session_state.scan_results = results
+
+    # Display results
+    if st.session_state.scan_results:
+        results = st.session_state.scan_results
+
+        # Summary metrics
+        total_signals = sum(r["total_signals"] for r in results)
+        active_signals = sum(r["active_count"] for r in results)
+        stocks_with_signals = sum(1 for r in results if r["total_signals"] > 0)
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Stocks Scanned", len(results))
+        c2.metric("With Signals", stocks_with_signals)
+        c3.metric("Total Signals", total_signals)
+        c4.metric("Active Zones", active_signals)
+
+        # Active entry zones table
+        if any(r["active_count"] > 0 for r in results):
+            st.subheader("Active Entry Zones (Recent)")
+            for r in results:
+                for zone in r["active_zones"]:
+                    with st.expander(
+                        f"{'🟢' if zone.signal_strength == 'Strong' else '🔵'} "
+                        f"{zone.symbol} — {zone.correction_type.name.replace('_', '-')} "
+                        f"| Entry: ₹{zone.entry_ideal:,.2f} | SL: ₹{zone.stop_loss:,.2f} "
+                        f"| Strength: {zone.signal_strength}"
+                    ):
+                        col_a, col_b = st.columns([2, 1])
+
+                        with col_a:
+                            fig = plot_candlestick_with_zones(r["df"].tail(120), [zone], zone.symbol)
+                            st.plotly_chart(fig, use_container_width=True)
+
+                        with col_b:
+                            st.markdown(f"""
+**Entry Zone**
+- Buy: ₹{zone.entry_low:,.2f} — ₹{zone.entry_high:,.2f}
+- Ideal: **₹{zone.entry_ideal:,.2f}**
+- Stop Loss: ₹{zone.stop_loss:,.2f}
+- Risk/Share: ₹{zone.risk_per_share:,.2f}
+
+**Targets**
+- T1 (1R): ₹{zone.target_1r:,.2f}
+- T1.5: ₹{zone.target_1_5r:,.2f}
+- T2 (2R): ₹{zone.target_2r:,.2f}
+- T3 (3R): ₹{zone.target_3r:,.2f}
+
+**Position Sizing** (₹1L, 2% risk)
+- Qty: {zone.position_size(100_000)} shares
+- Investment: ₹{zone.investment_amount(100_000):,.2f}
+""")
+                            if st.button(f"Paper Trade {zone.symbol}", key=f"pt_{zone.symbol}_{zone.date}"):
+                                try:
+                                    order = st.session_state.paper_trader.place_order(zone)
+                                    st.success(f"Paper order placed: {order.quantity} shares of {zone.symbol} @ ₹{order.price:,.2f}")
+                                except Exception as e:
+                                    st.error(str(e))
+
+        # All signals table
+        st.subheader("All Detected Signals")
+        table_data = []
+        for r in results:
+            for zone in r["zones"]:
+                table_data.append({
+                    "Symbol": zone.symbol,
+                    "Date": zone.date.strftime("%Y-%m-%d"),
+                    "Type": zone.correction_type.name.replace("_", "-"),
+                    "Entry (₹)": f"{zone.entry_ideal:,.2f}",
+                    "SL (₹)": f"{zone.stop_loss:,.2f}",
+                    "T1 (₹)": f"{zone.target_1r:,.2f}",
+                    "T2 (₹)": f"{zone.target_2r:,.2f}",
+                    "Risk/Share": f"₹{zone.risk_per_share:,.2f}",
+                    "Strength": zone.signal_strength,
+                    "Fib": f"{zone.fib_level:.1%}" if zone.fib_level else "—",
+                })
+
+        if table_data:
+            st.dataframe(
+                pd.DataFrame(table_data),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+
+def page_backtest():
+    st.header("Backtest Engine")
+    st.caption("Simulate the correction strategy on historical data")
+
+    col1, col2 = st.columns([1, 1])
+
+    with col1:
+        symbol = st.text_input("Symbol", "RELIANCE").strip().upper()
+        start_date = st.date_input("Start Date", pd.Timestamp("2020-01-01"))
+        end_date = st.date_input("End Date", pd.Timestamp.now())
+
+    with col2:
+        initial_capital = st.number_input("Capital (₹)", value=100_000, step=10_000)
+        min_rr = st.slider("Min Reward:Risk", 1.0, 4.0, 1.5, 0.5)
+        trailing_stop = st.checkbox("Trailing EMA Stop", value=True)
+
+    # Advanced settings
+    with st.expander("Advanced Detection Parameters"):
+        ac1, ac2, ac3 = st.columns(3)
+        with ac1:
+            min_rally = st.slider("Min Rally %", 5.0, 30.0, 15.0, 1.0)
+            min_correction = st.slider("Min Correction Drop %", 3.0, 15.0, 8.0, 1.0)
+        with ac2:
+            fib_min = st.slider("Fib Min", 0.20, 0.50, 0.30, 0.05)
+            fib_max = st.slider("Fib Max", 0.50, 0.80, 0.65, 0.05)
+        with ac3:
+            base_range = st.slider("Base Range % (Time-wise)", 3.0, 12.0, 7.0, 0.5)
+
+    if st.button("Run Backtest", type="primary", use_container_width=True):
+        with st.spinner(f"Backtesting {symbol}..."):
+            try:
+                df = fetch_ohlcv(symbol, start=str(start_date), end=str(end_date))
+                df["EMA"] = ema(df["Close"], 20)
+
+                dcfg = DetectorConfig(
+                    min_rally_pct=min_rally,
+                    min_correction_pct=min_correction,
+                    fib_retrace_min=fib_min,
+                    fib_retrace_max=fib_max,
+                    base_range_pct=base_range,
+                )
+                bcfg = BacktestConfig(
+                    min_rr=min_rr,
+                    use_trailing_stop=trailing_stop,
+                    initial_capital=initial_capital,
+                )
+
+                signals = detect_corrections(df, dcfg)
+                result = run_backtest(df, signals, bcfg)
+
+                # Metrics
+                c1, c2, c3, c4, c5 = st.columns(5)
+                c1.metric("Total Trades", result.total_trades)
+                c2.metric("Win Rate", f"{result.win_rate:.1f}%")
+                c3.metric("Avg R:R", f"{result.avg_rr:.2f}")
+                c4.metric("Max Drawdown", f"{result.max_drawdown:.1f}%")
+                c5.metric("Total Return", f"{result.total_return:.1f}%")
+
+                # Chart
+                fig = plot_backtest_results(df, result, symbol)
+                st.plotly_chart(fig, use_container_width=True)
+
+                # Trade log
+                if result.trades:
+                    st.subheader("Trade Log")
+                    trade_data = []
+                    for i, t in enumerate(result.trades, 1):
+                        ctype = "Price" if t.signal.correction_type == CorrectionType.PRICE_WISE else "Time"
+                        trade_data.append({
+                            "#": i,
+                            "Type": ctype,
+                            "Entry Date": t.entry_date.strftime("%Y-%m-%d") if isinstance(t.entry_date, pd.Timestamp) else str(t.entry_date),
+                            "Entry (₹)": f"{t.entry_price:,.2f}",
+                            "Exit Date": t.exit_date.strftime("%Y-%m-%d") if isinstance(t.exit_date, pd.Timestamp) else str(t.exit_date),
+                            "Exit (₹)": f"{t.exit_price:,.2f}" if t.exit_price else "—",
+                            "P&L (₹)": f"{t.pnl:,.2f}",
+                            "R Multiple": f"{t.r_multiple:.2f}",
+                            "Result": t.outcome.upper(),
+                        })
+                    st.dataframe(pd.DataFrame(trade_data), use_container_width=True, hide_index=True)
+
+                    # Additional analysis
+                    st.subheader("Analysis")
+                    ac1, ac2 = st.columns(2)
+
+                    with ac1:
+                        # Win/Loss by type
+                        pw = [t for t in result.trades if t.signal.correction_type == CorrectionType.PRICE_WISE]
+                        tw = [t for t in result.trades if t.signal.correction_type == CorrectionType.TIME_WISE]
+                        st.markdown(f"""
+**By Correction Type:**
+- Price-Wise: {len(pw)} trades, {sum(1 for t in pw if t.outcome=='win')}/{len(pw)} wins
+- Time-Wise: {len(tw)} trades, {sum(1 for t in tw if t.outcome=='win')}/{len(tw)} wins
+
+**Expectancy:** ₹{result.expectancy:,.2f} per trade
+""")
+
+                    with ac2:
+                        st.markdown(f"""
+**Capital:**
+- Initial: ₹{initial_capital:,.2f}
+- Final: ₹{initial_capital * (1 + result.total_return/100):,.2f}
+- P&L: ₹{initial_capital * result.total_return/100:,.2f}
+""")
+
+            except Exception as e:
+                st.error(f"Error: {e}")
+
+
+def page_paper_trading():
+    st.header("Paper Trading")
+    st.caption("Simulate real trading with virtual capital")
+
+    trader = st.session_state.paper_trader
+    portfolio = trader.get_portfolio()
+
+    # Portfolio overview
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Total Value", f"₹{portfolio.total_value:,.0f}", f"{portfolio.total_pnl_pct:+.1f}%")
+    c2.metric("Cash", f"₹{portfolio.cash:,.0f}")
+    c3.metric("Invested", f"₹{portfolio.invested_value:,.0f}")
+    c4.metric("Realized P&L", f"₹{portfolio.realized_pnl:,.0f}")
+    c5.metric("Win Rate", f"{portfolio.win_rate:.0f}%")
+
+    # Tabs
+    tab1, tab2, tab3, tab4 = st.tabs(["Open Positions", "Closed Trades", "Place Order", "Equity Curve"])
+
+    with tab1:
+        if portfolio.positions:
+            pos_data = []
+            for pos in portfolio.positions:
+                pos_data.append({
+                    "ID": pos.id,
+                    "Symbol": pos.symbol,
+                    "Qty": pos.quantity,
+                    "Entry (₹)": f"{pos.entry_price:,.2f}",
+                    "CMP (₹)": f"{pos.current_price:,.2f}",
+                    "SL (₹)": f"{pos.stop_loss:,.2f}",
+                    "T1 (₹)": f"{pos.target_1r:,.2f}",
+                    "T2 (₹)": f"{pos.target_2r:,.2f}",
+                    "P&L (₹)": f"{pos.pnl:,.2f}",
+                    "P&L %": f"{pos.pnl_pct:+.1f}%",
+                    "Type": pos.correction_type.replace("_", "-"),
+                })
+            st.dataframe(pd.DataFrame(pos_data), use_container_width=True, hide_index=True)
+
+            # Close position manually
+            st.subheader("Close Position")
+            pos_ids = [p.id for p in portfolio.positions]
+            pos_to_close = st.selectbox("Select Position", pos_ids, format_func=lambda x: f"ID: {x} — {next((p.symbol for p in portfolio.positions if p.id == x), '')}")
+            close_price = st.number_input("Exit Price (₹)", value=0.0, step=0.5)
+
+            if st.button("Close Position"):
+                if close_price > 0:
+                    trader.close_position_manual(pos_to_close, close_price)
+                    st.success("Position closed!")
+                    st.rerun()
+                else:
+                    st.warning("Enter a valid exit price")
+
+            # Update prices
+            if st.button("Refresh Prices"):
+                prices = {}
+                for pos in portfolio.positions:
+                    try:
+                        quote = get_live_quote(pos.symbol)
+                        prices[pos.symbol] = quote["price"]
+                    except Exception:
+                        pass
+                if prices:
+                    trader.update_prices(prices)
+                    trader.log_equity()
+                    st.success("Prices updated!")
+                    st.rerun()
+        else:
+            st.info("No open positions. Use the Scanner to find entry zones and place paper trades.")
+
+    with tab2:
+        if portfolio.closed_trades:
+            ct_data = []
+            for t in portfolio.closed_trades:
+                ct_data.append({
+                    "Symbol": t.symbol,
+                    "Qty": t.quantity,
+                    "Entry (₹)": f"{t.entry_price:,.2f}",
+                    "Exit (₹)": f"{t.exit_price:,.2f}" if t.exit_price else "—",
+                    "P&L (₹)": f"{t.pnl:,.2f}",
+                    "P&L %": f"{t.pnl_pct:+.1f}%",
+                    "Exit Reason": t.exit_reason or "—",
+                    "Closed": t.closed_at[:10] if t.closed_at else "—",
+                })
+            st.dataframe(pd.DataFrame(ct_data), use_container_width=True, hide_index=True)
+        else:
+            st.info("No closed trades yet.")
+
+    with tab3:
+        st.subheader("Manual Paper Order")
+        mc1, mc2 = st.columns(2)
+        with mc1:
+            order_symbol = st.text_input("Symbol", "RELIANCE", key="order_sym").strip().upper()
+            order_qty = st.number_input("Quantity", value=1, min_value=1, step=1)
+            order_price = st.number_input("Entry Price (₹)", value=0.0, step=0.5)
+        with mc2:
+            order_sl = st.number_input("Stop Loss (₹)", value=0.0, step=0.5)
+            order_target = st.number_input("Target (₹)", value=0.0, step=0.5)
+
+        if st.button("Place Paper Order", type="primary"):
+            if order_price > 0 and order_sl > 0 and order_target > 0:
+                # Create a synthetic entry zone
+                risk = order_price - order_sl
+                zone = EntryZone(
+                    symbol=order_symbol,
+                    date=pd.Timestamp.now(),
+                    correction_type=CorrectionType.PRICE_WISE,
+                    entry_low=order_price * 0.99,
+                    entry_ideal=order_price,
+                    entry_high=order_price * 1.01,
+                    stop_loss=order_sl,
+                    risk_per_share=risk,
+                    target_1r=order_price + risk,
+                    target_1_5r=order_price + risk * 1.5,
+                    target_2r=order_target,
+                    target_3r=order_price + risk * 3,
+                )
+                try:
+                    order = trader.place_order(zone, capital=portfolio.cash)
+                    st.success(f"Order placed: {order.quantity} shares of {order_symbol} @ ₹{order_price:,.2f}")
+                    st.rerun()
+                except Exception as e:
+                    st.error(str(e))
+            else:
+                st.warning("Fill in all price fields.")
+
+    with tab4:
+        eq_df = trader.get_equity_curve()
+        if not eq_df.empty:
+            import plotly.graph_objects as go
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(
+                x=eq_df["timestamp"], y=eq_df["total_value"],
+                mode="lines", fill="tozeroy",
+                line=dict(color="#9C27B0"),
+            ))
+            fig.update_layout(
+                title="Paper Trading Equity Curve",
+                yaxis_title="Portfolio Value (₹)",
+                template="plotly_dark",
+                height=400,
+            )
+            st.plotly_chart(fig, use_container_width=True)
+        else:
+            st.info("Equity curve data will appear after you start trading and refresh prices.")
+
+    # Reset button
+    st.markdown("---")
+    if st.button("Reset Paper Trading", type="secondary"):
+        trader.reset(capital=100_000)
+        st.success("Paper trading reset to ₹1,00,000")
+        st.rerun()
+
+
+def page_live_monitor():
+    st.header("Live Monitor")
+    st.caption("Real-time signal monitoring and auto paper trading")
+
+    # Monitor controls
+    col1, col2, col3 = st.columns([2, 1, 1])
+
+    with col1:
+        monitor_scope = st.selectbox(
+            "Watchlist",
+            ["NIFTY 50 (Top 10)", "NIFTY 50 (All)", "Custom"],
+            key="monitor_scope",
+        )
+
+    with col2:
+        scan_interval = st.selectbox("Scan Interval", ["5 min", "15 min", "30 min", "1 hour"], index=0)
+        interval_map = {"5 min": 300, "15 min": 900, "30 min": 1800, "1 hour": 3600}
+
+    with col3:
+        auto_trade = st.checkbox("Auto Paper Trade", value=False)
+
+    custom_watchlist = []
+    if monitor_scope == "Custom":
+        custom_input = st.text_input("Symbols (comma-separated)", "RELIANCE, TCS, INFY")
+        custom_watchlist = [s.strip().upper() for s in custom_input.split(",") if s.strip()]
+
+    # Determine watchlist
+    if monitor_scope == "NIFTY 50 (Top 10)":
+        watchlist = NIFTY50[:10]
+    elif monitor_scope == "NIFTY 50 (All)":
+        watchlist = NIFTY50
+    else:
+        watchlist = custom_watchlist
+
+    bc1, bc2 = st.columns(2)
+    with bc1:
+        if st.button("Run Single Scan", type="primary", use_container_width=True):
+            monitor_cfg = MonitorConfig(
+                watchlist=watchlist,
+                scan_interval_sec=interval_map[scan_interval],
+                detector_cfg=get_detector_config(),
+                auto_paper_trade=auto_trade,
+            )
+            monitor = LiveMonitor(monitor_cfg, st.session_state.paper_trader)
+            st.session_state.monitor = monitor
+
+            with st.spinner("Scanning..."):
+                zones = monitor.scan_once()
+
+            st.success(f"Scan complete. Found {sum(len(v) for v in zones.values())} active zones.")
+
+    with bc2:
+        if st.button("Refresh Positions", use_container_width=True):
+            portfolio = st.session_state.paper_trader.get_portfolio()
+            prices = {}
+            for pos in portfolio.positions:
+                try:
+                    quote = get_live_quote(pos.symbol)
+                    prices[pos.symbol] = quote["price"]
+                except Exception:
+                    pass
+            if prices:
+                st.session_state.paper_trader.update_prices(prices)
+                st.session_state.paper_trader.log_equity()
+                st.success("Positions updated!")
+                st.rerun()
+
+    # Display results
+    if st.session_state.monitor:
+        monitor = st.session_state.monitor
+        st.markdown("---")
+
+        # Active zones
+        if monitor.active_zones:
+            st.subheader(f"Active Entry Zones ({sum(len(v) for v in monitor.active_zones.values())})")
+            for symbol, zones in monitor.active_zones.items():
+                for zone in zones:
+                    ctype = "PW" if zone.correction_type == CorrectionType.PRICE_WISE else "TW"
+                    strength_color = "green" if zone.signal_strength == "Strong" else "blue"
+                    st.markdown(
+                        f":{strength_color}[**{symbol}**] {ctype} | "
+                        f"Entry: ₹{zone.entry_ideal:,.2f} | SL: ₹{zone.stop_loss:,.2f} | "
+                        f"T2: ₹{zone.target_2r:,.2f} | {zone.signal_strength}"
+                    )
+
+        # Alerts
+        alerts = monitor.get_recent_alerts()
+        if alerts:
+            st.subheader("Recent Alerts")
+            for alert in reversed(alerts[-10:]):
+                icon = "🟢" if alert.alert_type == "NEW_SIGNAL" else "📋"
+                st.text(f"{icon} [{alert.timestamp[:19]}] {alert.message}")
+
+
+def page_settings():
+    st.header("Settings")
+
+    tab1, tab2, tab3 = st.tabs(["Detection Parameters", "Paper Trading", "Broker Setup"])
+
+    with tab1:
+        st.subheader("Correction Detection Parameters")
+
+        st.session_state["min_rally_pct"] = st.slider(
+            "Min Rally %", 5.0, 30.0,
+            st.session_state.get("min_rally_pct", 15.0), 1.0,
+            help="Minimum rally size before a correction is considered",
+        )
+        st.session_state["min_correction_pct"] = st.slider(
+            "Min Correction Drop %", 3.0, 15.0,
+            st.session_state.get("min_correction_pct", 8.0), 1.0,
+        )
+
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**Price-Wise Parameters**")
+            st.session_state["fib_min"] = st.slider(
+                "Fib Retracement Min", 0.20, 0.50,
+                st.session_state.get("fib_min", 0.30), 0.05,
+            )
+            st.session_state["fib_max"] = st.slider(
+                "Fib Retracement Max", 0.50, 0.80,
+                st.session_state.get("fib_max", 0.65), 0.05,
+            )
+
+        with c2:
+            st.markdown("**Time-Wise Parameters**")
+            st.session_state["base_range_pct"] = st.slider(
+                "Base Range %", 3.0, 12.0,
+                st.session_state.get("base_range_pct", 7.0), 0.5,
+            )
+
+    with tab2:
+        st.subheader("Paper Trading Settings")
+        new_capital = st.number_input(
+            "Reset Capital (₹)", value=100_000, step=10_000,
+        )
+        if st.button("Reset Paper Portfolio"):
+            st.session_state.paper_trader.reset(capital=new_capital)
+            st.success(f"Portfolio reset to ₹{new_capital:,.0f}")
+
+    with tab3:
+        st.subheader("Broker Setup (Angel One)")
+        st.info(
+            "Angel One SmartAPI is free for algo trading. "
+            "Open an account at angelone.in and enable SmartAPI."
+        )
+
+        api_key = st.text_input("API Key", type="password")
+        client_id = st.text_input("Client ID")
+        password = st.text_input("Password", type="password")
+        totp_secret = st.text_input("TOTP Secret", type="password", help="From your authenticator app setup")
+
+        if st.button("Save Broker Credentials"):
+            if api_key and client_id and password and totp_secret:
+                from correction_backtest.broker import AngelOneBroker
+                AngelOneBroker.save_credentials(api_key, client_id, password, totp_secret)
+                st.success("Credentials saved securely!")
+            else:
+                st.warning("Fill in all fields")
+
+        st.markdown("---")
+        st.markdown("""
+**To enable real trading later:**
+1. Open Angel One account
+2. Enable SmartAPI at smartapi.angelone.in
+3. Get API Key and TOTP secret
+4. Save credentials above
+5. Use the Live Monitor with real broker mode
+""")
+
+
+# ── Router ──────────────────────────────────────────────────────────────────
+
+if page == "Scanner":
+    page_scanner()
+elif page == "Backtest":
+    page_backtest()
+elif page == "Paper Trading":
+    page_paper_trading()
+elif page == "Live Monitor":
+    page_live_monitor()
+elif page == "Settings":
+    page_settings()

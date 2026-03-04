@@ -1,71 +1,94 @@
-# Correction Backtest
+# Correction Backtest — Indian Market Edition
 
-Algorithmic detection and backtesting of **price-wise** and **time-wise** corrections in equity markets.
+Algorithmic detection and backtesting of **price-wise** and **time-wise** corrections in **NSE/BSE** stocks, with **paper trading** and **live execution** via Angel One.
 
-## What It Does
+## Features
 
-This tool implements a systematic 3-step framework:
+- **Correction Detection**: Algorithmic identification of price-wise and time-wise corrections
+- **Entry Zones**: Clear entry price, stop-loss, and target levels in INR
+- **Backtesting**: Full trade simulation with equity curve and performance metrics
+- **Paper Trading**: Virtual trading with ₹1L capital, SQLite persistence
+- **Live Monitor**: Real-time scanning of NIFTY 50 for new signals
+- **Streamlit Dashboard**: Web UI for all operations
+- **Broker Integration**: Angel One SmartAPI for real trade execution (when ready)
 
-1. **Define rules algorithmically** — no discretion, only quantifiable rules
-2. **Backtest in Python** — simulate trades on historical data
-3. **Validate & refine** — measure win rate, R:R, expectancy, drawdown across stocks/sectors
-
-### Price-Wise Correction Detection
-- Prior rally > 15% over 20–60 bars
-- Drop > 8% from swing high
-- Retracement between 30%–65% of rally (Fibonacci zone)
-- Volume in correction < 70% of rally average
-- **Entry trigger**: hammer/bullish engulfing candle, RSI divergence, close above 20 EMA, volume spike
-
-### Time-Wise Correction Detection
-- Prior rally (same criteria)
-- Tight sideways base: range < 7%
-- Volume dry-up: < 50% of rally average
-- EMA convergence: 20 EMA within 3% of price
-- **Entry trigger**: close above range high, volume > 2x base average, conviction candle (body > 60% of range)
-
-## Installation
+## Quick Start
 
 ```bash
 git clone https://github.com/Smacks8/correction-backtest.git
 cd correction-backtest
 pip install -r requirements.txt
+
+# Launch web dashboard
+python run.py dashboard
 ```
 
-## Usage
+Open http://localhost:8501 in your browser.
 
-### Single Ticker
+## CLI Usage
+
 ```bash
-python run.py --ticker AAPL --start 2018-01-01
+# Scan NIFTY 50 for entry zones
+python run.py scan
+
+# Scan specific stocks
+python run.py scan --symbols RELIANCE TCS INFY HDFCBANK
+
+# Scan a sector
+python run.py scan --sector "Banking & Finance"
+
+# Backtest a stock
+python run.py backtest RELIANCE --start 2020-01-01
+
+# Paper trading
+python run.py paper portfolio        # View portfolio
+python run.py paper reset --capital 200000  # Reset with ₹2L
+
+# Live monitoring
+python run.py monitor --watchlist RELIANCE TCS INFY
+
+# Setup broker (when ready for real trading)
+python run.py setup --broker angelone
 ```
 
-### Multi-Ticker Scan
-```bash
-python run.py --tickers AAPL MSFT NVDA AMZN GOOGL --start 2018-01-01
+## How It Works
+
+### Price-Wise Correction
+1. Prior rally > 15% over 20-60 bars
+2. Drop > 8% from swing high
+3. Fib retracement 30%-65% of rally
+4. Volume during correction < 70% of rally average
+5. **Entry trigger**: hammer/engulfing candle + RSI divergence + close above 20 EMA + volume spike
+
+### Time-Wise Correction
+1. Prior rally (same criteria)
+2. Tight sideways base: range < 7%
+3. Volume dry-up: < 50% of rally average
+4. EMA convergence: 20 EMA within 3% of price
+5. **Entry trigger**: close above range high + volume > 2x base average + conviction candle
+
+### Entry Zone Output
 ```
-
-### Custom Parameters
-```bash
-python run.py --ticker AAPL \
-    --min-rally 20 \
-    --min-correction 10 \
-    --fib-min 0.30 --fib-max 0.65 \
-    --min-rr 2.0 \
-    --save-charts --output-dir results/
+=======================================================
+  ENTRY ZONE — RELIANCE (PRICE-WISE)
+  Signal: 2024-11-15 | Strength: Strong
+=======================================================
+  Entry Zone:    Rs 2,450.00 — Rs 2,500.00
+  Ideal Entry:   Rs 2,475.00
+  Stop Loss:     Rs 2,380.00
+  Risk/Share:    Rs 95.00
+───────────────────────────────────────────────────────
+  Target 1R:     Rs 2,570.00  (+Rs 95.00)
+  Target 1.5R:   Rs 2,617.50  (+Rs 142.50)
+  Target 2R:     Rs 2,665.00  (+Rs 190.00)
+  Target 3R:     Rs 2,760.00  (+Rs 285.00)
+───────────────────────────────────────────────────────
+  Position Size: 21 shares (2% risk on Rs 1,00,000)
+  Investment:    Rs 51,975.00
+  Max Loss:      Rs 1,995.00
+  Profit @1R:    Rs 1,995.00
+=======================================================
 ```
-
-### Save Charts
-```bash
-python run.py --ticker AAPL --save-charts --output-dir results/
-```
-
-## Output
-
-The tool produces:
-- **Console summary**: win rate, avg R:R, expectancy, max drawdown, total return
-- **Trade log**: every entry/exit with P&L and R-multiple
-- **Price chart**: close price with entry/exit markers and equity curve
-- **Trade distribution**: R-multiple histogram, win/loss pie chart, stats panel
 
 ## Project Structure
 
@@ -73,20 +96,36 @@ The tool produces:
 correction-backtest/
 ├── correction_backtest/
 │   ├── __init__.py
-│   ├── indicators.py    # EMA, RSI, ATR, swing detection, candlestick patterns
-│   ├── detector.py      # Price-wise & time-wise correction detector
-│   ├── backtest.py      # Trade simulation engine
-│   ├── scanner.py       # Multi-ticker scanner with aggregation
-│   ├── visualize.py     # Matplotlib charts
-│   └── data.py          # yfinance data fetching
+│   ├── data.py           # Indian market data (yfinance with .NS suffix)
+│   ├── universe.py       # NIFTY 50 stock list, sector mapping
+│   ├── indicators.py     # EMA, RSI, ATR, swing detection, candlesticks
+│   ├── detector.py       # Price-wise & time-wise correction detector
+│   ├── entry_zone.py     # Entry zone with SL, targets, position sizing
+│   ├── backtest.py       # Historical trade simulation
+│   ├── paper_trader.py   # Paper trading engine (SQLite)
+│   ├── monitor.py        # Live signal monitoring
+│   ├── broker.py         # Angel One SmartAPI integration
+│   ├── scanner.py        # Multi-ticker scanner
+│   ├── visualize.py      # Matplotlib charts
+│   └── dashboard.py      # Streamlit web dashboard
 ├── tests/
-│   ├── test_indicators.py
-│   ├── test_detector.py
-│   └── test_backtest.py
-├── run.py               # CLI entry point
-├── requirements.txt
-└── pyproject.toml
+├── run.py                # CLI entry point
+└── requirements.txt
 ```
+
+## Workflow
+
+1. **Scan** → Find stocks with active correction entry zones
+2. **Backtest** → Validate the strategy on historical data
+3. **Paper Trade** → Test with virtual money until confident
+4. **Go Live** → Execute real trades via Angel One
+
+## Broker Setup (When Ready)
+
+1. Open Angel One account at [angelone.in](https://www.angelone.in)
+2. Enable SmartAPI at [smartapi.angelone.in](https://smartapi.angelone.in)
+3. Run `python run.py setup --broker angelone`
+4. Enter API Key, Client ID, Password, TOTP Secret
 
 ## Key Metrics
 
@@ -95,10 +134,9 @@ correction-backtest/
 | Win Rate | > 50% |
 | Average R:R | > 1.5 |
 | Expectancy | Positive |
-| Max Drawdown | Minimized |
+| Max Drawdown | < 15% |
 
-## Stop Loss & Target Rules
+## Data Source
 
-- **Price-wise**: Stop = 1 ATR below the correction low
-- **Time-wise**: Stop = below the base low
-- **Target**: 1.5R minimum (risk-reward), optional trailing stop with 20 EMA
+Uses **yfinance** (free) for NSE/BSE data. Symbols are auto-suffixed with `.NS` for NSE.
+Supports daily, weekly, and monthly intervals going back to 2000+.
