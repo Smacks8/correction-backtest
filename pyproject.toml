@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.backends._legacy:_Backend"
+
+[project]
+name = "correction-backtest"
+version = "0.1.0"
+description = "Algorithmic detection and backtesting of price-wise and time-wise corrections"
+requires-python = ">=3.10"
+dependencies = [
+    "yfinance>=0.2.31",
+    "pandas>=2.0.0",
+    "numpy>=1.24.0",
+    "matplotlib>=3.7.0",
+]
+
+[project.scripts]
+correction-backtest = "correction_backtest.cli:main"
