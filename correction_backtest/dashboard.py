@@ -636,21 +636,19 @@ def page_scanner():
         c3.metric("Total Signals", total_signals)
         c4.metric("Active Zones", active_signals_count)
 
-        # ── Active Entry Zones with checkboxes to select for paper trade ──
+        # ── Active Entry Zones ──
         active_results = [r for r in results if r["active_count"] > 0]
         if active_results:
-            st.subheader("Active Entry Zones (Recent)")
-            st.caption("Select the stocks you want to paper trade, then click 'Paper Trade Selected'")
+            st.subheader("Active Entry Zones")
 
-            # Get existing positions to show status
+            # Get existing positions
             portfolio = st.session_state.paper_trader.get_portfolio()
             existing_symbols = {p.symbol for p in portfolio.positions}
 
-            # Build flat list of all active zones with their data
+            # Build flat list of all active zones
             all_active = []
             for r in active_results:
                 for zone in r["active_zones"]:
-                    # Find matching signal
                     matching_signal = None
                     for sig in r["signals"]:
                         if sig.date == zone.date and sig.correction_type == zone.correction_type:
@@ -663,199 +661,79 @@ def page_scanner():
                         "already_held": zone.symbol in existing_symbols,
                     })
 
-            # ── Selection checkboxes + Trade Selected button ──
-            selected_indices = []
+            # ── SELECTION TABLE: editable dataframe with Select column ──
+            select_data = []
             for i, item in enumerate(all_active):
                 zone = item["zone"]
-                ctype_label = zone.correction_type.name.replace("_", "-")
-                strength_icon = {"Strong": "🟢", "Normal": "🔵", "Weak": "🟡"}.get(zone.signal_strength, "⚪")
+                ctype = "Price-Wise" if zone.correction_type == CorrectionType.PRICE_WISE else "Time-Wise"
+                select_data.append({
+                    "Select": False,
+                    "Symbol": zone.symbol,
+                    "Type": ctype,
+                    "Strength": zone.signal_strength,
+                    "Entry": zone.entry_ideal,
+                    "Stop Loss": zone.stop_loss,
+                    "Target (T2)": zone.target_2r,
+                    "Risk/Share": zone.risk_per_share,
+                    "Status": "Held" if item["already_held"] else "New",
+                })
 
-                header_col1, header_col2 = st.columns([0.05, 0.95])
-                with header_col1:
-                    if item["already_held"]:
-                        st.checkbox(
-                            "sel", value=False, key=f"sel_{zone.symbol}_{zone.date}_{i}",
-                            disabled=True, label_visibility="collapsed",
-                        )
-                    else:
-                        checked = st.checkbox(
-                            "sel", value=False, key=f"sel_{zone.symbol}_{zone.date}_{i}",
-                            label_visibility="collapsed",
-                        )
-                        if checked:
-                            selected_indices.append(i)
+            select_df = pd.DataFrame(select_data)
 
-                with header_col2:
-                    held_tag = " (Already Held)" if item["already_held"] else ""
-                    with st.expander(
-                        f"{strength_icon} **{zone.symbol}** — {ctype_label} "
-                        f"| Entry: ₹{zone.entry_ideal:,.2f} | SL: ₹{zone.stop_loss:,.2f} "
-                        f"| T2: ₹{zone.target_2r:,.2f} | {zone.signal_strength}{held_tag}"
-                    ):
-                        # ── Tab layout inside expander ──
-                        tab_chart, tab_why, tab_trade = st.tabs(["Technical Chart", "Why This Stock?", "Trade Setup"])
+            st.markdown("**Select stocks to paper trade:**")
+            edited_df = st.data_editor(
+                select_df,
+                use_container_width=True,
+                hide_index=True,
+                disabled=["Symbol", "Type", "Strength", "Entry", "Stop Loss", "Target (T2)", "Risk/Share", "Status"],
+                column_config={
+                    "Select": st.column_config.CheckboxColumn("Select", default=False),
+                    "Entry": st.column_config.NumberColumn("Entry (Rs)", format="%.2f"),
+                    "Stop Loss": st.column_config.NumberColumn("SL (Rs)", format="%.2f"),
+                    "Target (T2)": st.column_config.NumberColumn("T2 (Rs)", format="%.2f"),
+                    "Risk/Share": st.column_config.NumberColumn("Risk (Rs)", format="%.2f"),
+                },
+                key="zone_selector",
+            )
 
-                        with tab_chart:
-                            try:
-                                if item["signal"] is not None:
-                                    fig = plot_detailed_analysis_chart(
-                                        item["df"].copy(), zone, item["signal"], zone.symbol
-                                    )
-                                    st.plotly_chart(fig, use_container_width=True, config={
-                                        "modeBarButtonsToAdd": [
-                                            "drawline", "drawcircle", "drawrect",
-                                            "drawopenpath", "eraseshape",
-                                        ],
-                                        "displayModeBar": True,
-                                        "scrollZoom": True,
-                                    })
-                                    st.caption(
-                                        "Use the drawing tools in the toolbar to annotate the chart "
-                                        "(line, rectangle, circle, freehand). Scroll to zoom."
-                                    )
-                                else:
-                                    fig = plot_candlestick_with_zones(
-                                        item["df"].tail(120), [zone], zone.symbol
-                                    )
-                                    st.plotly_chart(fig, use_container_width=True)
-                            except Exception as chart_err:
-                                st.error(f"Chart error: {chart_err}")
-                                # Fallback to simple chart
-                                try:
-                                    fig = plot_candlestick_with_zones(
-                                        item["df"].tail(120), [zone], zone.symbol
-                                    )
-                                    st.plotly_chart(fig, use_container_width=True)
-                                except Exception:
-                                    st.warning("Could not render chart for this stock.")
+            # Get selected rows
+            selected_rows = edited_df[edited_df["Select"] == True]
+            selected_indices = list(selected_rows.index)
+            # Filter out already-held stocks
+            tradeable_selected = [i for i in selected_indices if not all_active[i]["already_held"]]
 
-                        with tab_why:
-                            try:
-                                if item["signal"] is not None:
-                                    rationale = build_signal_rationale(zone, item["signal"], item["df"])
-
-                                    st.markdown(f"### {rationale['correction_type']}")
-                                    st.markdown("---")
-
-                                    st.markdown("#### Detection Rules Satisfied")
-                                    for rule in rationale["rules_satisfied"]:
-                                        st.markdown(f"- {rule}")
-
-                                    st.markdown("#### Entry Trigger Logic")
-                                    for logic in rationale["entry_logic"]:
-                                        st.markdown(f"- {logic}")
-
-                                    st.markdown("#### Target Calculation")
-                                    for tgt in rationale["target_logic"]:
-                                        st.markdown(f"- {tgt}")
-
-                                    st.markdown("#### Risk Assessment")
-                                    for risk_item in rationale["risk_assessment"]:
-                                        st.markdown(f"- {risk_item}")
-                                else:
-                                    # Even without signal, show what we know from the zone
-                                    ctype_name = "Price-Wise Correction" if zone.correction_type == CorrectionType.PRICE_WISE else "Time-Wise Correction (Sideways Base)"
-                                    st.markdown(f"### {ctype_name}")
-                                    st.markdown("---")
-                                    st.markdown("#### Why This Stock?")
-                                    if zone.rally_pct > 0:
-                                        st.markdown(f"- Prior rally of **{zone.rally_pct:.1f}%** detected — meets >=15% threshold")
-                                    if zone.correction_pct > 0:
-                                        st.markdown(f"- Correction of **{zone.correction_pct:.1f}%** from swing high")
-                                    if zone.fib_level is not None:
-                                        st.markdown(f"- Fibonacci retracement at **{zone.fib_level:.1%}** — within golden zone")
-                                    st.markdown(f"- Signal strength: **{zone.signal_strength}**")
-                                    st.markdown("#### Target Calculation")
-                                    st.markdown(f"- Risk per share: **₹{zone.risk_per_share:,.2f}**")
-                                    st.markdown(f"- T1 (1R): ₹{zone.target_1r:,.2f} | T2 (2R): ₹{zone.target_2r:,.2f} | T3 (3R): ₹{zone.target_3r:,.2f}")
-                            except Exception as why_err:
-                                st.error(f"Analysis error: {why_err}")
-
-                        with tab_trade:
-                            tc1, tc2 = st.columns([1, 1])
-
-                            with tc1:
-                                st.markdown(f"""
-**Entry Zone**
-- Buy Range: ₹{zone.entry_low:,.2f} — ₹{zone.entry_high:,.2f}
-- Ideal Entry: **₹{zone.entry_ideal:,.2f}**
-- Stop Loss: ₹{zone.stop_loss:,.2f}
-- Risk/Share: ₹{zone.risk_per_share:,.2f}
-
-**Targets**
-| Target | Price | R:R |
-|--------|-------|-----|
-| T1 (1R) | ₹{zone.target_1r:,.2f} | 1:1 |
-| T1.5 | ₹{zone.target_1_5r:,.2f} | 1.5:1 |
-| T2 (2R) | ₹{zone.target_2r:,.2f} | 2:1 |
-| T3 (3R) | ₹{zone.target_3r:,.2f} | 3:1 |
-""")
-
-                            with tc2:
-                                p = st.session_state.paper_trader.get_portfolio()
-                                qty = zone.position_size(p.cash)
-                                inv = zone.investment_amount(p.cash)
-                                max_loss = zone.potential_loss(p.cash)
-                                profit_1r = zone.potential_profit_1r(p.cash)
-                                st.markdown(f"""
-**Position Sizing** (2% risk)
-- Available Cash: ₹{p.cash:,.0f}
-- Qty: **{qty} shares**
-- Investment: ₹{inv:,.2f}
-- Max Loss: ₹{max_loss:,.2f}
-- Profit @T1: ₹{profit_1r:,.2f}
-""")
-                                if item["already_held"]:
-                                    st.warning(f"Already holding {zone.symbol}")
-                                else:
-                                    if st.button(
-                                        f"Paper Trade {zone.symbol}",
-                                        key=f"pt_{zone.symbol}_{zone.date}_{i}",
-                                        type="primary",
-                                        use_container_width=True,
-                                    ):
-                                        try:
-                                            order = st.session_state.paper_trader.place_order(zone)
-                                            st.success(
-                                                f"Placed: {order.quantity} shares of "
-                                                f"{zone.symbol} @ ₹{order.price:,.2f}"
-                                            )
-                                            st.rerun()
-                                        except Exception as e:
-                                            st.error(str(e))
-
-            # ── Trade Selected button (outside the loop) ──
-            st.markdown("---")
-            sel_col1, sel_col2, sel_col3 = st.columns([2, 1, 1])
-            with sel_col1:
-                if selected_indices:
-                    selected_names = [all_active[i]["zone"].symbol for i in selected_indices]
-                    st.markdown(f"**Selected for paper trade:** {', '.join(selected_names)}")
+            # ── Trade buttons ──
+            btn_col1, btn_col2, btn_col3 = st.columns([2, 1, 1])
+            with btn_col1:
+                if tradeable_selected:
+                    names = [all_active[i]["zone"].symbol for i in tradeable_selected]
+                    st.success(f"Selected: {', '.join(names)}")
                 else:
-                    st.caption("Tick the checkboxes next to stocks you want to paper trade, then click the button.")
-            with sel_col2:
+                    st.caption("Tick 'Select' column for the stocks you want, then click a button below.")
+
+            with btn_col2:
                 if st.button(
-                    f"Paper Trade Selected ({len(selected_indices)})",
+                    f"Trade Selected ({len(tradeable_selected)})",
                     type="primary",
                     use_container_width=True,
-                    disabled=len(selected_indices) == 0,
+                    disabled=len(tradeable_selected) == 0,
                 ):
                     traded = []
-                    for idx in selected_indices:
+                    for idx in tradeable_selected:
                         zone = all_active[idx]["zone"]
                         try:
                             order = st.session_state.paper_trader.place_order(zone)
-                            traded.append(f"{zone.symbol} ({order.quantity} @ ₹{order.price:,.2f})")
+                            traded.append(f"{zone.symbol} ({order.quantity} @ Rs{order.price:,.2f})")
                         except Exception as e:
                             st.warning(f"Could not trade {zone.symbol}: {e}")
                     if traded:
                         st.success(f"Placed {len(traded)} paper trade(s): {', '.join(traded)}")
                         st.rerun()
-            with sel_col3:
-                # Trade All shortcut
+
+            with btn_col3:
                 tradeable_count = sum(1 for item in all_active if not item["already_held"])
                 if st.button(
-                    f"Trade All ({tradeable_count})",
+                    f"Trade All New ({tradeable_count})",
                     use_container_width=True,
                     disabled=tradeable_count == 0,
                 ):
@@ -872,6 +750,172 @@ def page_scanner():
                         st.success(f"Placed {len(traded)} paper trade(s): {', '.join(traded)}")
                         st.rerun()
 
+            # ── DETAILED ANALYSIS: expandable per stock ──
+            st.markdown("---")
+            st.subheader("Detailed Analysis Per Stock")
+            st.caption("Click on any stock below to see technical chart, reasoning, and trade setup")
+
+            for i, item in enumerate(all_active):
+                zone = item["zone"]
+                ctype_label = "Price-Wise" if zone.correction_type == CorrectionType.PRICE_WISE else "Time-Wise"
+                strength_icon = {"Strong": "🟢", "Normal": "🔵", "Weak": "🟡"}.get(zone.signal_strength, "⚪")
+                held_tag = " [HELD]" if item["already_held"] else ""
+
+                with st.expander(
+                    f"{strength_icon} {zone.symbol} — {ctype_label} | "
+                    f"Entry: Rs{zone.entry_ideal:,.2f} | SL: Rs{zone.stop_loss:,.2f} | "
+                    f"T2: Rs{zone.target_2r:,.2f} | {zone.signal_strength}{held_tag}"
+                ):
+                    # Three tabs inside
+                    tab_chart, tab_why, tab_trade = st.tabs(
+                        ["Technical Chart", "Why This Stock?", "Trade Setup"]
+                    )
+
+                    with tab_chart:
+                        try:
+                            if item["signal"] is not None:
+                                fig = plot_detailed_analysis_chart(
+                                    item["df"].copy(), zone, item["signal"], zone.symbol
+                                )
+                                st.plotly_chart(fig, use_container_width=True, config={
+                                    "modeBarButtonsToAdd": [
+                                        "drawline", "drawcircle", "drawrect",
+                                        "drawopenpath", "eraseshape",
+                                    ],
+                                    "displayModeBar": True,
+                                    "scrollZoom": True,
+                                })
+                                st.caption(
+                                    "Toolbar: use Draw Line, Rectangle, Circle, Freehand to annotate. "
+                                    "Use Eraser to remove. Scroll to zoom."
+                                )
+                            else:
+                                fig = plot_candlestick_with_zones(
+                                    item["df"].tail(120), [zone], zone.symbol
+                                )
+                                st.plotly_chart(fig, use_container_width=True)
+                        except Exception as chart_err:
+                            st.error(f"Chart error: {chart_err}")
+                            try:
+                                fig = plot_candlestick_with_zones(
+                                    item["df"].tail(120), [zone], zone.symbol
+                                )
+                                st.plotly_chart(fig, use_container_width=True)
+                            except Exception:
+                                st.warning("Could not render chart.")
+
+                    with tab_why:
+                        try:
+                            if item["signal"] is not None:
+                                rationale = build_signal_rationale(
+                                    zone, item["signal"], item["df"]
+                                )
+                                st.markdown(f"### {rationale['correction_type']}")
+                                st.markdown("---")
+
+                                st.markdown("#### Detection Rules Satisfied")
+                                for rule in rationale["rules_satisfied"]:
+                                    st.markdown(f"- {rule}")
+
+                                st.markdown("#### Entry Trigger Logic")
+                                for logic in rationale["entry_logic"]:
+                                    st.markdown(f"- {logic}")
+
+                                st.markdown("#### Target Calculation")
+                                for tgt in rationale["target_logic"]:
+                                    st.markdown(f"- {tgt}")
+
+                                st.markdown("#### Risk Assessment")
+                                for risk_item in rationale["risk_assessment"]:
+                                    st.markdown(f"- {risk_item}")
+                            else:
+                                ctype_name = ("Price-Wise Correction"
+                                              if zone.correction_type == CorrectionType.PRICE_WISE
+                                              else "Time-Wise Correction (Sideways Base)")
+                                st.markdown(f"### {ctype_name}")
+                                st.markdown("---")
+                                st.markdown("#### Why This Stock?")
+                                if zone.rally_pct > 0:
+                                    st.markdown(
+                                        f"- Prior rally of **{zone.rally_pct:.1f}%** — "
+                                        f"meets >=15% threshold"
+                                    )
+                                if zone.correction_pct > 0:
+                                    st.markdown(
+                                        f"- Correction of **{zone.correction_pct:.1f}%** "
+                                        f"from swing high"
+                                    )
+                                if zone.fib_level is not None:
+                                    st.markdown(
+                                        f"- Fibonacci retracement at "
+                                        f"**{zone.fib_level:.1%}** — within golden zone"
+                                    )
+                                st.markdown(
+                                    f"- Signal strength: **{zone.signal_strength}**"
+                                )
+                                st.markdown("#### Target Calculation")
+                                st.markdown(
+                                    f"- Risk per share: **Rs{zone.risk_per_share:,.2f}**"
+                                )
+                                st.markdown(
+                                    f"- T1: Rs{zone.target_1r:,.2f} | "
+                                    f"T2: Rs{zone.target_2r:,.2f} | "
+                                    f"T3: Rs{zone.target_3r:,.2f}"
+                                )
+                        except Exception as why_err:
+                            st.error(f"Analysis error: {why_err}")
+
+                    with tab_trade:
+                        tc1, tc2 = st.columns([1, 1])
+                        with tc1:
+                            st.markdown(f"""
+**Entry Zone**
+- Buy Range: Rs{zone.entry_low:,.2f} — Rs{zone.entry_high:,.2f}
+- Ideal Entry: **Rs{zone.entry_ideal:,.2f}**
+- Stop Loss: Rs{zone.stop_loss:,.2f}
+- Risk/Share: Rs{zone.risk_per_share:,.2f}
+
+**Targets**
+| Target | Price | R:R |
+|--------|-------|-----|
+| T1 (1R) | Rs{zone.target_1r:,.2f} | 1:1 |
+| T1.5 | Rs{zone.target_1_5r:,.2f} | 1.5:1 |
+| T2 (2R) | Rs{zone.target_2r:,.2f} | 2:1 |
+| T3 (3R) | Rs{zone.target_3r:,.2f} | 3:1 |
+""")
+                        with tc2:
+                            p = st.session_state.paper_trader.get_portfolio()
+                            qty = zone.position_size(p.cash)
+                            inv = zone.investment_amount(p.cash)
+                            max_loss = zone.potential_loss(p.cash)
+                            profit_1r = zone.potential_profit_1r(p.cash)
+                            st.markdown(f"""
+**Position Sizing** (2% risk)
+- Available Cash: Rs{p.cash:,.0f}
+- Qty: **{qty} shares**
+- Investment: Rs{inv:,.2f}
+- Max Loss: Rs{max_loss:,.2f}
+- Profit @T1: Rs{profit_1r:,.2f}
+""")
+                            if item["already_held"]:
+                                st.warning(f"Already holding {zone.symbol}")
+                            else:
+                                if st.button(
+                                    f"Paper Trade {zone.symbol}",
+                                    key=f"pt_{zone.symbol}_{zone.date}_{i}",
+                                    type="primary",
+                                    use_container_width=True,
+                                ):
+                                    try:
+                                        order = st.session_state.paper_trader.place_order(zone)
+                                        st.success(
+                                            f"Placed: {order.quantity} shares of "
+                                            f"{zone.symbol} @ Rs{order.price:,.2f}"
+                                        )
+                                        st.rerun()
+                                    except Exception as e:
+                                        st.error(str(e))
+
         # All signals table
         st.subheader("All Detected Signals")
         table_data = []
@@ -881,11 +925,11 @@ def page_scanner():
                     "Symbol": zone.symbol,
                     "Date": zone.date.strftime("%Y-%m-%d"),
                     "Type": zone.correction_type.name.replace("_", "-"),
-                    "Entry (₹)": f"{zone.entry_ideal:,.2f}",
-                    "SL (₹)": f"{zone.stop_loss:,.2f}",
-                    "T1 (₹)": f"{zone.target_1r:,.2f}",
-                    "T2 (₹)": f"{zone.target_2r:,.2f}",
-                    "Risk/Share": f"₹{zone.risk_per_share:,.2f}",
+                    "Entry": f"{zone.entry_ideal:,.2f}",
+                    "SL": f"{zone.stop_loss:,.2f}",
+                    "T1": f"{zone.target_1r:,.2f}",
+                    "T2": f"{zone.target_2r:,.2f}",
+                    "Risk/Share": f"{zone.risk_per_share:,.2f}",
                     "Strength": zone.signal_strength,
                     "Fib": f"{zone.fib_level:.1%}" if zone.fib_level else "—",
                 })
