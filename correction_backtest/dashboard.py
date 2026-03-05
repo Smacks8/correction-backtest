@@ -52,8 +52,8 @@ if "scan_results" not in st.session_state:
 if "live_refresh_active" not in st.session_state:
     st.session_state.live_refresh_active = False
 
-if "auto_trade_enabled" not in st.session_state:
-    st.session_state.auto_trade_enabled = False
+
+
 
 
 # ── Sidebar ─────────────────────────────────────────────────────────────────
@@ -417,19 +417,28 @@ def build_signal_rationale(zone: EntryZone, signal, df: pd.DataFrame) -> dict:
         if idx < len(df):
             row = df.iloc[idx]
             triggers = []
-            if "Hammer" in df.columns and row.get("Hammer", False):
-                triggers.append("Hammer candlestick pattern")
-            if "BullEngulf" in df.columns and row.get("BullEngulf", False):
-                triggers.append("Bullish engulfing pattern")
-            if "EMA" in df.columns and row["Close"] > row.get("EMA", 0):
-                triggers.append("Price closed above 20 EMA")
+            try:
+                if "Hammer" in df.columns and bool(row["Hammer"]):
+                    triggers.append("Hammer candlestick pattern")
+            except (KeyError, ValueError):
+                pass
+            try:
+                if "BullEngulf" in df.columns and bool(row["BullEngulf"]):
+                    triggers.append("Bullish engulfing pattern")
+            except (KeyError, ValueError):
+                pass
+            try:
+                if "EMA" in df.columns and float(row["Close"]) > float(row["EMA"]):
+                    triggers.append("Price closed above 20 EMA")
+            except (KeyError, ValueError, TypeError):
+                pass
             if triggers:
                 rationale["entry_logic"].append("Bullish reversal confirmed by: " + ", ".join(triggers))
             else:
                 rationale["entry_logic"].append("Entry triggered by bullish price action + EMA reclaim + volume spike")
 
             rationale["entry_logic"].append(
-                f"Signal bar volume spike confirms institutional buying interest"
+                "Signal bar volume spike confirms institutional buying interest"
             )
     else:
         # Time-wise rules
@@ -558,102 +567,59 @@ def page_scanner():
         custom_input = st.text_input("Enter symbols (comma-separated)", "RELIANCE, TCS, INFY, HDFCBANK")
         custom_symbols = [s.strip().upper() for s in custom_input.split(",") if s.strip()]
 
-    # ── Auto Paper Trade toggle ──
-    scan_col1, scan_col2 = st.columns([3, 1])
-    with scan_col1:
-        if st.button("Scan Now", type="primary", use_container_width=True):
-            # Determine watchlist
-            if scan_scope == "NIFTY 50 (All)":
-                watchlist = NIFTY50
-            elif scan_scope == "Custom Symbols":
-                watchlist = custom_symbols
-            else:
-                sector = scan_scope.replace("Sector: ", "")
-                watchlist = NIFTY50_SECTORS.get(sector, [])
+    if st.button("Scan Now", type="primary", use_container_width=True):
+        # Determine watchlist
+        if scan_scope == "NIFTY 50 (All)":
+            watchlist = NIFTY50
+        elif scan_scope == "Custom Symbols":
+            watchlist = custom_symbols
+        else:
+            sector = scan_scope.replace("Sector: ", "")
+            watchlist = NIFTY50_SECTORS.get(sector, [])
 
-            if not watchlist:
-                st.warning("No symbols to scan.")
-                return
+        if not watchlist:
+            st.warning("No symbols to scan.")
+            return
 
-            cfg = get_detector_config()
-            progress = st.progress(0, text="Scanning...")
-            results = []
+        cfg = get_detector_config()
+        progress = st.progress(0, text="Scanning...")
+        results = []
 
-            for i, symbol in enumerate(watchlist):
-                progress.progress((i + 1) / len(watchlist), text=f"Scanning {symbol}...")
-                try:
-                    start_date = (pd.Timestamp.now() - pd.Timedelta(days=lookback_days)).strftime("%Y-%m-%d")
-                    df = fetch_ohlcv(symbol, start=start_date)
-                    signals = detect_corrections(df, cfg)
+        for i, symbol in enumerate(watchlist):
+            progress.progress((i + 1) / len(watchlist), text=f"Scanning {symbol}...")
+            try:
+                start_date = (pd.Timestamp.now() - pd.Timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+                df = fetch_ohlcv(symbol, start=start_date)
+                signals = detect_corrections(df, cfg)
 
-                    if signals:
-                        zones = [signal_to_entry_zone(s, df, symbol) for s in signals]
-                        active = find_active_entry_zones(df, signals, symbol, lookback_bars=15)
+                if signals:
+                    zones = [signal_to_entry_zone(s, df, symbol) for s in signals]
+                    active = find_active_entry_zones(df, signals, symbol, lookback_bars=15)
 
-                        # Build signal lookup for active zones
-                        active_signals = []
-                        for sig in signals:
-                            if sig.bar_index >= max(0, len(df) - 15):
-                                active_signals.append(sig)
+                    # Apply filter
+                    if signal_filter == "Price-Wise Only":
+                        active = [z for z in active if z.correction_type == CorrectionType.PRICE_WISE]
+                        zones = [z for z in zones if z.correction_type == CorrectionType.PRICE_WISE]
+                    elif signal_filter == "Time-Wise Only":
+                        active = [z for z in active if z.correction_type == CorrectionType.TIME_WISE]
+                        zones = [z for z in zones if z.correction_type == CorrectionType.TIME_WISE]
+                    elif signal_filter == "Strong Only":
+                        active = [z for z in active if z.signal_strength == "Strong"]
 
-                        # Apply filter
-                        if signal_filter == "Price-Wise Only":
-                            active = [z for z in active if z.correction_type == CorrectionType.PRICE_WISE]
-                            zones = [z for z in zones if z.correction_type == CorrectionType.PRICE_WISE]
-                            active_signals = [s for s in active_signals if s.correction_type == CorrectionType.PRICE_WISE]
-                        elif signal_filter == "Time-Wise Only":
-                            active = [z for z in active if z.correction_type == CorrectionType.TIME_WISE]
-                            zones = [z for z in zones if z.correction_type == CorrectionType.TIME_WISE]
-                            active_signals = [s for s in active_signals if s.correction_type == CorrectionType.TIME_WISE]
-                        elif signal_filter == "Strong Only":
-                            active = [z for z in active if z.signal_strength == "Strong"]
-                            active_signals = [s for s, z in zip(active_signals, active)] if len(active_signals) == len(active) else active_signals
+                    results.append({
+                        "symbol": symbol,
+                        "df": df,
+                        "signals": signals,
+                        "zones": zones,
+                        "active_zones": active,
+                        "total_signals": len(signals),
+                        "active_count": len(active),
+                    })
+            except Exception:
+                pass  # skip failed symbols
 
-                        results.append({
-                            "symbol": symbol,
-                            "df": df,
-                            "signals": signals,
-                            "active_signals": active_signals,
-                            "zones": zones,
-                            "active_zones": active,
-                            "total_signals": len(signals),
-                            "active_count": len(active),
-                        })
-                except Exception as e:
-                    pass  # skip failed symbols
-
-            progress.empty()
-            st.session_state.scan_results = results
-
-            # ── Auto paper trade if enabled ──
-            if st.session_state.auto_trade_enabled and results:
-                auto_traded = []
-                portfolio = st.session_state.paper_trader.get_portfolio()
-                # Get existing open position symbols to avoid duplicates
-                existing_symbols = {p.symbol for p in portfolio.positions}
-
-                for r in results:
-                    for zone in r["active_zones"]:
-                        if zone.symbol in existing_symbols:
-                            continue  # skip if already holding
-                        try:
-                            order = st.session_state.paper_trader.place_order(zone)
-                            auto_traded.append(f"{zone.symbol} ({order.quantity} shares @ ₹{order.price:,.2f})")
-                            existing_symbols.add(zone.symbol)
-                        except Exception:
-                            pass  # insufficient funds etc.
-
-                if auto_traded:
-                    st.success(f"Auto paper traded {len(auto_traded)} positions: " + ", ".join(auto_traded))
-                elif any(r["active_count"] > 0 for r in results):
-                    st.info("All active zone stocks already in portfolio or insufficient funds.")
-
-    with scan_col2:
-        st.session_state.auto_trade_enabled = st.toggle(
-            "Auto Paper Trade",
-            value=st.session_state.auto_trade_enabled,
-            help="Automatically place paper trades for all active zones when scanning. Skips stocks already in portfolio.",
-        )
+        progress.empty()
+        st.session_state.scan_results = results
 
     # Display results
     if st.session_state.scan_results:
@@ -661,111 +627,149 @@ def page_scanner():
 
         # Summary metrics
         total_signals = sum(r["total_signals"] for r in results)
-        active_signals = sum(r["active_count"] for r in results)
+        active_signals_count = sum(r["active_count"] for r in results)
         stocks_with_signals = sum(1 for r in results if r["total_signals"] > 0)
 
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Stocks Scanned", len(results))
         c2.metric("With Signals", stocks_with_signals)
         c3.metric("Total Signals", total_signals)
-        c4.metric("Active Zones", active_signals)
+        c4.metric("Active Zones", active_signals_count)
 
-        # ── One-click Trade All button ──
+        # ── Active Entry Zones with checkboxes to select for paper trade ──
         active_results = [r for r in results if r["active_count"] > 0]
-        if active_results and not st.session_state.auto_trade_enabled:
+        if active_results:
+            st.subheader("Active Entry Zones (Recent)")
+            st.caption("Select the stocks you want to paper trade, then click 'Paper Trade Selected'")
+
+            # Get existing positions to show status
             portfolio = st.session_state.paper_trader.get_portfolio()
             existing_symbols = {p.symbol for p in portfolio.positions}
-            tradeable_zones = []
+
+            # Build flat list of all active zones with their data
+            all_active = []
             for r in active_results:
                 for zone in r["active_zones"]:
-                    if zone.symbol not in existing_symbols:
-                        tradeable_zones.append(zone)
-
-            if tradeable_zones:
-                st.markdown("---")
-                trade_col1, trade_col2 = st.columns([3, 1])
-                with trade_col1:
-                    st.markdown(f"**{len(tradeable_zones)} new trade(s) available** — stocks not already in portfolio")
-                with trade_col2:
-                    if st.button(f"Paper Trade All ({len(tradeable_zones)})", type="primary", use_container_width=True):
-                        traded = []
-                        for zone in tradeable_zones:
-                            try:
-                                order = st.session_state.paper_trader.place_order(zone)
-                                traded.append(f"{zone.symbol}")
-                            except Exception:
-                                pass
-                        if traded:
-                            st.success(f"Placed {len(traded)} paper trades: {', '.join(traded)}")
-                            st.rerun()
-
-        # Active entry zones with detailed dropdown
-        if any(r["active_count"] > 0 for r in results):
-            st.subheader("Active Entry Zones (Recent)")
-
-            for r in results:
-                # Match active zones to their signals
-                active_zone_signals = []
-                for zone in r["active_zones"]:
+                    # Find matching signal
                     matching_signal = None
                     for sig in r["signals"]:
                         if sig.date == zone.date and sig.correction_type == zone.correction_type:
                             matching_signal = sig
                             break
-                    active_zone_signals.append((zone, matching_signal))
+                    all_active.append({
+                        "zone": zone,
+                        "signal": matching_signal,
+                        "df": r["df"],
+                        "already_held": zone.symbol in existing_symbols,
+                    })
 
-                for zone, signal in active_zone_signals:
-                    ctype_label = zone.correction_type.name.replace("_", "-")
-                    strength_icon = {"Strong": "🟢", "Normal": "🔵", "Weak": "🟡"}.get(zone.signal_strength, "⚪")
+            # ── Selection checkboxes + Trade Selected button ──
+            selected_indices = []
+            for i, item in enumerate(all_active):
+                zone = item["zone"]
+                ctype_label = zone.correction_type.name.replace("_", "-")
+                strength_icon = {"Strong": "🟢", "Normal": "🔵", "Weak": "🟡"}.get(zone.signal_strength, "⚪")
 
+                header_col1, header_col2 = st.columns([0.05, 0.95])
+                with header_col1:
+                    if item["already_held"]:
+                        st.checkbox(
+                            "sel", value=False, key=f"sel_{zone.symbol}_{zone.date}_{i}",
+                            disabled=True, label_visibility="collapsed",
+                        )
+                    else:
+                        checked = st.checkbox(
+                            "sel", value=False, key=f"sel_{zone.symbol}_{zone.date}_{i}",
+                            label_visibility="collapsed",
+                        )
+                        if checked:
+                            selected_indices.append(i)
+
+                with header_col2:
+                    held_tag = " (Already Held)" if item["already_held"] else ""
                     with st.expander(
                         f"{strength_icon} **{zone.symbol}** — {ctype_label} "
                         f"| Entry: ₹{zone.entry_ideal:,.2f} | SL: ₹{zone.stop_loss:,.2f} "
-                        f"| T2: ₹{zone.target_2r:,.2f} | Strength: {zone.signal_strength}"
+                        f"| T2: ₹{zone.target_2r:,.2f} | {zone.signal_strength}{held_tag}"
                     ):
                         # ── Tab layout inside expander ──
                         tab_chart, tab_why, tab_trade = st.tabs(["Technical Chart", "Why This Stock?", "Trade Setup"])
 
                         with tab_chart:
-                            if signal is not None:
-                                fig = plot_detailed_analysis_chart(r["df"].copy(), zone, signal, zone.symbol)
-                                st.plotly_chart(fig, use_container_width=True, config={
-                                    "modeBarButtonsToAdd": [
-                                        "drawline", "drawcircle", "drawrect",
-                                        "drawopenpath", "eraseshape",
-                                    ],
-                                    "displayModeBar": True,
-                                    "scrollZoom": True,
-                                })
-                                st.caption("Use the drawing tools in the toolbar to annotate the chart (line, rectangle, circle, freehand).")
-                            else:
-                                fig = plot_candlestick_with_zones(r["df"].tail(120), [zone], zone.symbol)
-                                st.plotly_chart(fig, use_container_width=True)
+                            try:
+                                if item["signal"] is not None:
+                                    fig = plot_detailed_analysis_chart(
+                                        item["df"].copy(), zone, item["signal"], zone.symbol
+                                    )
+                                    st.plotly_chart(fig, use_container_width=True, config={
+                                        "modeBarButtonsToAdd": [
+                                            "drawline", "drawcircle", "drawrect",
+                                            "drawopenpath", "eraseshape",
+                                        ],
+                                        "displayModeBar": True,
+                                        "scrollZoom": True,
+                                    })
+                                    st.caption(
+                                        "Use the drawing tools in the toolbar to annotate the chart "
+                                        "(line, rectangle, circle, freehand). Scroll to zoom."
+                                    )
+                                else:
+                                    fig = plot_candlestick_with_zones(
+                                        item["df"].tail(120), [zone], zone.symbol
+                                    )
+                                    st.plotly_chart(fig, use_container_width=True)
+                            except Exception as chart_err:
+                                st.error(f"Chart error: {chart_err}")
+                                # Fallback to simple chart
+                                try:
+                                    fig = plot_candlestick_with_zones(
+                                        item["df"].tail(120), [zone], zone.symbol
+                                    )
+                                    st.plotly_chart(fig, use_container_width=True)
+                                except Exception:
+                                    st.warning("Could not render chart for this stock.")
 
                         with tab_why:
-                            if signal is not None:
-                                rationale = build_signal_rationale(zone, signal, r["df"])
+                            try:
+                                if item["signal"] is not None:
+                                    rationale = build_signal_rationale(zone, item["signal"], item["df"])
 
-                                st.markdown(f"### {rationale['correction_type']}")
-                                st.markdown("---")
+                                    st.markdown(f"### {rationale['correction_type']}")
+                                    st.markdown("---")
 
-                                st.markdown("#### Detection Rules Satisfied")
-                                for rule in rationale["rules_satisfied"]:
-                                    st.markdown(f"- {rule}")
+                                    st.markdown("#### Detection Rules Satisfied")
+                                    for rule in rationale["rules_satisfied"]:
+                                        st.markdown(f"- {rule}")
 
-                                st.markdown("#### Entry Trigger Logic")
-                                for logic in rationale["entry_logic"]:
-                                    st.markdown(f"- {logic}")
+                                    st.markdown("#### Entry Trigger Logic")
+                                    for logic in rationale["entry_logic"]:
+                                        st.markdown(f"- {logic}")
 
-                                st.markdown("#### Target Calculation")
-                                for target in rationale["target_logic"]:
-                                    st.markdown(f"- {target}")
+                                    st.markdown("#### Target Calculation")
+                                    for tgt in rationale["target_logic"]:
+                                        st.markdown(f"- {tgt}")
 
-                                st.markdown("#### Risk Assessment")
-                                for risk_item in rationale["risk_assessment"]:
-                                    st.markdown(f"- {risk_item}")
-                            else:
-                                st.info("Detailed signal data not available for this zone.")
+                                    st.markdown("#### Risk Assessment")
+                                    for risk_item in rationale["risk_assessment"]:
+                                        st.markdown(f"- {risk_item}")
+                                else:
+                                    # Even without signal, show what we know from the zone
+                                    ctype_name = "Price-Wise Correction" if zone.correction_type == CorrectionType.PRICE_WISE else "Time-Wise Correction (Sideways Base)"
+                                    st.markdown(f"### {ctype_name}")
+                                    st.markdown("---")
+                                    st.markdown("#### Why This Stock?")
+                                    if zone.rally_pct > 0:
+                                        st.markdown(f"- Prior rally of **{zone.rally_pct:.1f}%** detected — meets >=15% threshold")
+                                    if zone.correction_pct > 0:
+                                        st.markdown(f"- Correction of **{zone.correction_pct:.1f}%** from swing high")
+                                    if zone.fib_level is not None:
+                                        st.markdown(f"- Fibonacci retracement at **{zone.fib_level:.1%}** — within golden zone")
+                                    st.markdown(f"- Signal strength: **{zone.signal_strength}**")
+                                    st.markdown("#### Target Calculation")
+                                    st.markdown(f"- Risk per share: **₹{zone.risk_per_share:,.2f}**")
+                                    st.markdown(f"- T1 (1R): ₹{zone.target_1r:,.2f} | T2 (2R): ₹{zone.target_2r:,.2f} | T3 (3R): ₹{zone.target_3r:,.2f}")
+                            except Exception as why_err:
+                                st.error(f"Analysis error: {why_err}")
 
                         with tab_trade:
                             tc1, tc2 = st.columns([1, 1])
@@ -789,25 +793,84 @@ def page_scanner():
 
                             with tc2:
                                 p = st.session_state.paper_trader.get_portfolio()
+                                qty = zone.position_size(p.cash)
+                                inv = zone.investment_amount(p.cash)
+                                max_loss = zone.potential_loss(p.cash)
+                                profit_1r = zone.potential_profit_1r(p.cash)
                                 st.markdown(f"""
 **Position Sizing** (2% risk)
 - Available Cash: ₹{p.cash:,.0f}
-- Qty: **{zone.position_size(p.cash)} shares**
-- Investment: ₹{zone.investment_amount(p.cash):,.2f}
-- Max Loss: ₹{zone.potential_loss(p.cash):,.2f}
-- Profit @T1: ₹{zone.potential_profit_1r(p.cash):,.2f}
+- Qty: **{qty} shares**
+- Investment: ₹{inv:,.2f}
+- Max Loss: ₹{max_loss:,.2f}
+- Profit @T1: ₹{profit_1r:,.2f}
 """)
-                                existing = {pos.symbol for pos in p.positions}
-                                if zone.symbol in existing:
+                                if item["already_held"]:
                                     st.warning(f"Already holding {zone.symbol}")
                                 else:
-                                    if st.button(f"Paper Trade {zone.symbol}", key=f"pt_{zone.symbol}_{zone.date}", type="primary", use_container_width=True):
+                                    if st.button(
+                                        f"Paper Trade {zone.symbol}",
+                                        key=f"pt_{zone.symbol}_{zone.date}_{i}",
+                                        type="primary",
+                                        use_container_width=True,
+                                    ):
                                         try:
                                             order = st.session_state.paper_trader.place_order(zone)
-                                            st.success(f"Placed: {order.quantity} shares of {zone.symbol} @ ₹{order.price:,.2f}")
+                                            st.success(
+                                                f"Placed: {order.quantity} shares of "
+                                                f"{zone.symbol} @ ₹{order.price:,.2f}"
+                                            )
                                             st.rerun()
                                         except Exception as e:
                                             st.error(str(e))
+
+            # ── Trade Selected button (outside the loop) ──
+            st.markdown("---")
+            sel_col1, sel_col2, sel_col3 = st.columns([2, 1, 1])
+            with sel_col1:
+                if selected_indices:
+                    selected_names = [all_active[i]["zone"].symbol for i in selected_indices]
+                    st.markdown(f"**Selected for paper trade:** {', '.join(selected_names)}")
+                else:
+                    st.caption("Tick the checkboxes next to stocks you want to paper trade, then click the button.")
+            with sel_col2:
+                if st.button(
+                    f"Paper Trade Selected ({len(selected_indices)})",
+                    type="primary",
+                    use_container_width=True,
+                    disabled=len(selected_indices) == 0,
+                ):
+                    traded = []
+                    for idx in selected_indices:
+                        zone = all_active[idx]["zone"]
+                        try:
+                            order = st.session_state.paper_trader.place_order(zone)
+                            traded.append(f"{zone.symbol} ({order.quantity} @ ₹{order.price:,.2f})")
+                        except Exception as e:
+                            st.warning(f"Could not trade {zone.symbol}: {e}")
+                    if traded:
+                        st.success(f"Placed {len(traded)} paper trade(s): {', '.join(traded)}")
+                        st.rerun()
+            with sel_col3:
+                # Trade All shortcut
+                tradeable_count = sum(1 for item in all_active if not item["already_held"])
+                if st.button(
+                    f"Trade All ({tradeable_count})",
+                    use_container_width=True,
+                    disabled=tradeable_count == 0,
+                ):
+                    traded = []
+                    for item in all_active:
+                        if item["already_held"]:
+                            continue
+                        try:
+                            order = st.session_state.paper_trader.place_order(item["zone"])
+                            traded.append(item["zone"].symbol)
+                        except Exception:
+                            pass
+                    if traded:
+                        st.success(f"Placed {len(traded)} paper trade(s): {', '.join(traded)}")
+                        st.rerun()
 
         # All signals table
         st.subheader("All Detected Signals")
