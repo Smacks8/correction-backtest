@@ -7,6 +7,8 @@ Run with: streamlit run correction_backtest/dashboard.py
 from __future__ import annotations
 
 import sys
+import time
+import threading
 from pathlib import Path
 
 import streamlit as st
@@ -23,7 +25,7 @@ from correction_backtest.backtest import BacktestConfig, run_backtest
 from correction_backtest.paper_trader import PaperTrader
 from correction_backtest.monitor import LiveMonitor, MonitorConfig
 from correction_backtest.universe import NIFTY50, NIFTY50_SECTORS, get_all_sectors
-from correction_backtest.indicators import ema
+from correction_backtest.indicators import ema, rsi, atr, volume_sma
 
 
 # ── Page Config ────────────────────────────────────────────────────────────
@@ -46,6 +48,12 @@ if "monitor" not in st.session_state:
 
 if "scan_results" not in st.session_state:
     st.session_state.scan_results = None
+
+if "live_refresh_active" not in st.session_state:
+    st.session_state.live_refresh_active = False
+
+if "auto_trade_enabled" not in st.session_state:
+    st.session_state.auto_trade_enabled = False
 
 
 # ── Sidebar ─────────────────────────────────────────────────────────────────
@@ -152,6 +160,320 @@ def plot_candlestick_with_zones(df: pd.DataFrame, zones: list[EntryZone], symbol
     return fig
 
 
+def plot_detailed_analysis_chart(df: pd.DataFrame, zone: EntryZone, signal, symbol: str):
+    """
+    Build a multi-panel interactive chart showing the full correction story:
+    - Panel 1: Price with rally, correction, and entry annotations + drawing tools
+    - Panel 2: Volume with average line
+    - Panel 3: RSI with overbought/oversold
+    """
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    fig = make_subplots(
+        rows=3, cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.04,
+        row_heights=[0.55, 0.2, 0.25],
+        subplot_titles=[
+            f"{symbol} — Correction Setup Analysis",
+            "Volume Profile",
+            "RSI (14)",
+        ],
+    )
+
+    # ── Panel 1: Candlestick with annotations ──
+    fig.add_trace(go.Candlestick(
+        x=df["Date"], open=df["Open"], high=df["High"],
+        low=df["Low"], close=df["Close"], name=symbol,
+        increasing_line_color="#26a69a", decreasing_line_color="#ef5350",
+    ), row=1, col=1)
+
+    # 20 EMA
+    if "EMA" not in df.columns:
+        df = df.copy()
+        df["EMA"] = ema(df["Close"], 20)
+    fig.add_trace(go.Scatter(
+        x=df["Date"], y=df["EMA"],
+        mode="lines", name="20 EMA",
+        line=dict(color="orange", width=1.5, dash="solid"),
+    ), row=1, col=1)
+
+    # Rally phase highlight (green shaded area)
+    rally_start = signal.rally_start_idx
+    rally_end = signal.rally_end_idx
+    if rally_start < len(df) and rally_end < len(df):
+        rally_dates = df["Date"].iloc[rally_start:rally_end + 1]
+        rally_highs = df["High"].iloc[rally_start:rally_end + 1]
+        rally_lows = df["Low"].iloc[rally_start:rally_end + 1]
+        fig.add_trace(go.Scatter(
+            x=list(rally_dates) + list(rally_dates[::-1]),
+            y=list(rally_highs) + list(rally_lows[::-1]),
+            fill="toself", fillcolor="rgba(76,175,80,0.08)",
+            line=dict(color="rgba(76,175,80,0.3)", width=1),
+            name="Rally Phase", showlegend=True,
+        ), row=1, col=1)
+
+        # Rally start marker
+        fig.add_trace(go.Scatter(
+            x=[df["Date"].iloc[rally_start]],
+            y=[df["Low"].iloc[rally_start]],
+            mode="markers+text",
+            marker=dict(symbol="triangle-up", size=14, color="#4CAF50"),
+            text=["Rally Start"], textposition="bottom center",
+            textfont=dict(size=10, color="#4CAF50"),
+            name="Rally Start", showlegend=False,
+        ), row=1, col=1)
+
+        # Swing high marker
+        fig.add_trace(go.Scatter(
+            x=[df["Date"].iloc[rally_end]],
+            y=[df["High"].iloc[rally_end]],
+            mode="markers+text",
+            marker=dict(symbol="triangle-down", size=14, color="#FF9800"),
+            text=["Swing High"], textposition="top center",
+            textfont=dict(size=10, color="#FF9800"),
+            name="Swing High", showlegend=False,
+        ), row=1, col=1)
+
+    # Correction phase highlight (red shaded area)
+    corr_start = signal.correction_start_idx
+    signal_bar = signal.bar_index
+    if corr_start < len(df) and signal_bar < len(df):
+        corr_dates = df["Date"].iloc[corr_start:signal_bar + 1]
+        corr_highs = df["High"].iloc[corr_start:signal_bar + 1]
+        corr_lows = df["Low"].iloc[corr_start:signal_bar + 1]
+        if len(corr_dates) > 1:
+            fig.add_trace(go.Scatter(
+                x=list(corr_dates) + list(corr_dates[::-1]),
+                y=list(corr_highs) + list(corr_lows[::-1]),
+                fill="toself", fillcolor="rgba(244,67,54,0.08)",
+                line=dict(color="rgba(244,67,54,0.3)", width=1),
+                name="Correction Phase", showlegend=True,
+            ), row=1, col=1)
+
+    # Entry signal marker
+    if signal_bar < len(df):
+        fig.add_trace(go.Scatter(
+            x=[df["Date"].iloc[signal_bar]],
+            y=[df["Close"].iloc[signal_bar]],
+            mode="markers+text",
+            marker=dict(symbol="star", size=16, color="#FFD700", line=dict(width=1, color="#000")),
+            text=["BUY SIGNAL"], textposition="top center",
+            textfont=dict(size=11, color="#FFD700", family="Arial Black"),
+            name="Entry Signal", showlegend=False,
+        ), row=1, col=1)
+
+    # Entry zone band
+    entry_color = "rgba(76,175,80,0.15)" if zone.signal_strength == "Strong" else "rgba(33,150,243,0.15)"
+    fig.add_hrect(
+        y0=zone.entry_low, y1=zone.entry_high,
+        fillcolor=entry_color,
+        line=dict(color="#4CAF50" if zone.signal_strength == "Strong" else "#2196F3", width=1, dash="dash"),
+        annotation_text="Entry Zone", annotation_position="top left",
+        row=1, col=1,
+    )
+
+    # Stop loss
+    fig.add_hline(
+        y=zone.stop_loss, line_color="#F44336", line_dash="dash", line_width=2,
+        annotation_text=f"Stop Loss: ₹{zone.stop_loss:,.0f}",
+        annotation_position="bottom right",
+        row=1, col=1,
+    )
+
+    # Targets
+    for label, target, tcolor, dash in [
+        ("T1 (1R)", zone.target_1r, "#4CAF50", "dot"),
+        ("T2 (2R)", zone.target_2r, "#2196F3", "dashdot"),
+        ("T3 (3R)", zone.target_3r, "#9C27B0", "dash"),
+    ]:
+        fig.add_hline(
+            y=target, line_color=tcolor, line_dash=dash, line_width=1.5,
+            annotation_text=f"{label}: ₹{target:,.0f}",
+            annotation_position="top right",
+            row=1, col=1,
+        )
+
+    # Fibonacci level line (if price-wise)
+    if zone.fib_level is not None and rally_start < len(df) and rally_end < len(df):
+        rally_high_price = df["High"].iloc[rally_end]
+        rally_low_price = df["Low"].iloc[rally_start]
+        fib_price = rally_high_price - zone.fib_level * (rally_high_price - rally_low_price)
+        fig.add_hline(
+            y=fib_price, line_color="#FF9800", line_dash="dot", line_width=1,
+            annotation_text=f"Fib {zone.fib_level:.1%}: ₹{fib_price:,.0f}",
+            annotation_position="bottom left",
+            row=1, col=1,
+        )
+
+    # ── Panel 2: Volume ──
+    colors = ["#26a69a" if c >= o else "#ef5350" for c, o in zip(df["Close"], df["Open"])]
+    fig.add_trace(go.Bar(
+        x=df["Date"], y=df["Volume"], marker_color=colors,
+        name="Volume", showlegend=False,
+    ), row=2, col=1)
+
+    # Volume average line
+    vol_avg = volume_sma(df["Volume"], 20)
+    fig.add_trace(go.Scatter(
+        x=df["Date"], y=vol_avg,
+        mode="lines", name="Vol 20 SMA",
+        line=dict(color="#FFD700", width=1),
+    ), row=2, col=1)
+
+    # ── Panel 3: RSI ──
+    rsi_series = rsi(df["Close"], 14)
+    fig.add_trace(go.Scatter(
+        x=df["Date"], y=rsi_series,
+        mode="lines", name="RSI (14)",
+        line=dict(color="#AB47BC", width=1.5),
+    ), row=3, col=1)
+    fig.add_hline(y=70, line_color="rgba(244,67,54,0.5)", line_dash="dot", row=3, col=1)
+    fig.add_hline(y=30, line_color="rgba(76,175,80,0.5)", line_dash="dot", row=3, col=1)
+    fig.add_hrect(y0=70, y1=100, fillcolor="rgba(244,67,54,0.05)", line_width=0, row=3, col=1)
+    fig.add_hrect(y0=0, y1=30, fillcolor="rgba(76,175,80,0.05)", line_width=0, row=3, col=1)
+
+    # Mark RSI at signal bar
+    if signal_bar < len(rsi_series):
+        rsi_at_signal = rsi_series.iloc[signal_bar]
+        if not np.isnan(rsi_at_signal):
+            fig.add_trace(go.Scatter(
+                x=[df["Date"].iloc[signal_bar]],
+                y=[rsi_at_signal],
+                mode="markers",
+                marker=dict(symbol="star", size=12, color="#FFD700"),
+                name="RSI at Signal", showlegend=False,
+            ), row=3, col=1)
+
+    # ── Layout with drawing tools ──
+    fig.update_layout(
+        height=750,
+        template="plotly_dark",
+        xaxis_rangeslider_visible=False,
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        # Enable drawing tools
+        dragmode="drawline",
+        newshape=dict(
+            line=dict(color="#FFD700", width=2),
+            fillcolor="rgba(255,215,0,0.1)",
+        ),
+        modebar_add=[
+            "drawline", "drawcircle", "drawrect",
+            "drawopenpath", "eraseshape",
+        ],
+    )
+    fig.update_yaxes(title_text="Price (₹)", row=1, col=1)
+    fig.update_yaxes(title_text="Volume", row=2, col=1)
+    fig.update_yaxes(title_text="RSI", range=[0, 100], row=3, col=1)
+
+    return fig
+
+
+def build_signal_rationale(zone: EntryZone, signal, df: pd.DataFrame) -> dict:
+    """
+    Build a detailed explanation of WHY this stock was picked,
+    including all the detection rules that were satisfied.
+    """
+    idx = signal.bar_index
+    rally_start = signal.rally_start_idx
+    rally_end = signal.rally_end_idx
+
+    rationale = {
+        "correction_type": "Price-Wise Correction" if signal.correction_type == CorrectionType.PRICE_WISE else "Time-Wise Correction (Sideways Base)",
+        "rules_satisfied": [],
+        "entry_logic": [],
+        "target_logic": [],
+        "risk_assessment": [],
+    }
+
+    # Rally info
+    if rally_start < len(df) and rally_end < len(df):
+        rally_low = df["Low"].iloc[rally_start]
+        rally_high = df["High"].iloc[rally_end]
+        rally_pct = (rally_high - rally_low) / rally_low * 100 if rally_low > 0 else 0
+        rally_bars = rally_end - rally_start
+
+        rationale["rules_satisfied"].append(
+            f"Prior rally of **{rally_pct:.1f}%** detected over {rally_bars} bars "
+            f"(₹{rally_low:,.0f} to ₹{rally_high:,.0f}) — meets >=15% threshold"
+        )
+
+    if signal.correction_type == CorrectionType.PRICE_WISE:
+        # Price-wise rules
+        if zone.correction_pct > 0:
+            rationale["rules_satisfied"].append(
+                f"Correction drop of **{zone.correction_pct:.1f}%** from swing high — meets >=8% threshold"
+            )
+        if zone.fib_level is not None:
+            rationale["rules_satisfied"].append(
+                f"Fibonacci retracement at **{zone.fib_level:.1%}** — within 30%-65% golden zone"
+            )
+        rationale["rules_satisfied"].append(
+            "Volume during correction lower than rally average — confirms healthy pullback"
+        )
+
+        # Entry trigger
+        if idx < len(df):
+            row = df.iloc[idx]
+            triggers = []
+            if "Hammer" in df.columns and row.get("Hammer", False):
+                triggers.append("Hammer candlestick pattern")
+            if "BullEngulf" in df.columns and row.get("BullEngulf", False):
+                triggers.append("Bullish engulfing pattern")
+            if "EMA" in df.columns and row["Close"] > row.get("EMA", 0):
+                triggers.append("Price closed above 20 EMA")
+            if triggers:
+                rationale["entry_logic"].append("Bullish reversal confirmed by: " + ", ".join(triggers))
+            else:
+                rationale["entry_logic"].append("Entry triggered by bullish price action + EMA reclaim + volume spike")
+
+            rationale["entry_logic"].append(
+                f"Signal bar volume spike confirms institutional buying interest"
+            )
+    else:
+        # Time-wise rules
+        rationale["rules_satisfied"].append(
+            "Tight sideways range detected — base formation (<=7% range)"
+        )
+        rationale["rules_satisfied"].append(
+            "Volume dry-up during base — sellers exhausted"
+        )
+        rationale["rules_satisfied"].append(
+            "EMA convergence — price consolidating around moving average"
+        )
+        rationale["entry_logic"].append(
+            "Breakout above base resistance with strong volume (>2x base average)"
+        )
+        rationale["entry_logic"].append(
+            "Conviction candle — body >60% of range confirms genuine breakout"
+        )
+
+    # Target logic
+    risk = zone.risk_per_share
+    rationale["target_logic"] = [
+        f"Risk per share: **₹{risk:,.2f}** (entry ₹{zone.entry_ideal:,.2f} - SL ₹{zone.stop_loss:,.2f})",
+        f"T1 (1R): ₹{zone.target_1r:,.2f} — conservative target, 1x risk reward",
+        f"T2 (2R): ₹{zone.target_2r:,.2f} — primary target, 2x risk reward",
+        f"T3 (3R): ₹{zone.target_3r:,.2f} — stretch target, 3x risk reward",
+    ]
+
+    # Risk assessment
+    strength_color = "green" if zone.signal_strength == "Strong" else ("blue" if zone.signal_strength == "Normal" else "orange")
+    rationale["risk_assessment"] = [
+        f"Signal strength: **{zone.signal_strength}** :{strength_color}[{zone.signal_strength}]",
+        f"Risk/Reward at T2: **1:{zone.reward_risk_2:.1f}**",
+    ]
+    if zone.rally_pct > 20:
+        rationale["risk_assessment"].append("Strong prior trend supports continuation")
+    if zone.fib_level and 0.35 <= zone.fib_level <= 0.42:
+        rationale["risk_assessment"].append("Fibonacci 38.2% — strongest reversal level")
+    elif zone.fib_level and 0.58 <= zone.fib_level <= 0.65:
+        rationale["risk_assessment"].append("Fibonacci 61.8% — deep value entry, higher risk/reward")
+
+    return rationale
+
+
 def plot_backtest_results(df: pd.DataFrame, result, symbol: str):
     """Plot backtest results with trades."""
     import plotly.graph_objects as go
@@ -236,59 +558,102 @@ def page_scanner():
         custom_input = st.text_input("Enter symbols (comma-separated)", "RELIANCE, TCS, INFY, HDFCBANK")
         custom_symbols = [s.strip().upper() for s in custom_input.split(",") if s.strip()]
 
-    if st.button("Scan Now", type="primary", use_container_width=True):
-        # Determine watchlist
-        if scan_scope == "NIFTY 50 (All)":
-            watchlist = NIFTY50
-        elif scan_scope == "Custom Symbols":
-            watchlist = custom_symbols
-        else:
-            sector = scan_scope.replace("Sector: ", "")
-            watchlist = NIFTY50_SECTORS.get(sector, [])
+    # ── Auto Paper Trade toggle ──
+    scan_col1, scan_col2 = st.columns([3, 1])
+    with scan_col1:
+        if st.button("Scan Now", type="primary", use_container_width=True):
+            # Determine watchlist
+            if scan_scope == "NIFTY 50 (All)":
+                watchlist = NIFTY50
+            elif scan_scope == "Custom Symbols":
+                watchlist = custom_symbols
+            else:
+                sector = scan_scope.replace("Sector: ", "")
+                watchlist = NIFTY50_SECTORS.get(sector, [])
 
-        if not watchlist:
-            st.warning("No symbols to scan.")
-            return
+            if not watchlist:
+                st.warning("No symbols to scan.")
+                return
 
-        cfg = get_detector_config()
-        progress = st.progress(0, text="Scanning...")
-        results = []
+            cfg = get_detector_config()
+            progress = st.progress(0, text="Scanning...")
+            results = []
 
-        for i, symbol in enumerate(watchlist):
-            progress.progress((i + 1) / len(watchlist), text=f"Scanning {symbol}...")
-            try:
-                start_date = (pd.Timestamp.now() - pd.Timedelta(days=lookback_days)).strftime("%Y-%m-%d")
-                df = fetch_ohlcv(symbol, start=start_date)
-                signals = detect_corrections(df, cfg)
+            for i, symbol in enumerate(watchlist):
+                progress.progress((i + 1) / len(watchlist), text=f"Scanning {symbol}...")
+                try:
+                    start_date = (pd.Timestamp.now() - pd.Timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+                    df = fetch_ohlcv(symbol, start=start_date)
+                    signals = detect_corrections(df, cfg)
 
-                if signals:
-                    zones = [signal_to_entry_zone(s, df, symbol) for s in signals]
-                    active = find_active_entry_zones(df, signals, symbol, lookback_bars=15)
+                    if signals:
+                        zones = [signal_to_entry_zone(s, df, symbol) for s in signals]
+                        active = find_active_entry_zones(df, signals, symbol, lookback_bars=15)
 
-                    # Apply filter
-                    if signal_filter == "Price-Wise Only":
-                        active = [z for z in active if z.correction_type == CorrectionType.PRICE_WISE]
-                        zones = [z for z in zones if z.correction_type == CorrectionType.PRICE_WISE]
-                    elif signal_filter == "Time-Wise Only":
-                        active = [z for z in active if z.correction_type == CorrectionType.TIME_WISE]
-                        zones = [z for z in zones if z.correction_type == CorrectionType.TIME_WISE]
-                    elif signal_filter == "Strong Only":
-                        active = [z for z in active if z.signal_strength == "Strong"]
+                        # Build signal lookup for active zones
+                        active_signals = []
+                        for sig in signals:
+                            if sig.bar_index >= max(0, len(df) - 15):
+                                active_signals.append(sig)
 
-                    results.append({
-                        "symbol": symbol,
-                        "df": df,
-                        "signals": signals,
-                        "zones": zones,
-                        "active_zones": active,
-                        "total_signals": len(signals),
-                        "active_count": len(active),
-                    })
-            except Exception as e:
-                pass  # skip failed symbols
+                        # Apply filter
+                        if signal_filter == "Price-Wise Only":
+                            active = [z for z in active if z.correction_type == CorrectionType.PRICE_WISE]
+                            zones = [z for z in zones if z.correction_type == CorrectionType.PRICE_WISE]
+                            active_signals = [s for s in active_signals if s.correction_type == CorrectionType.PRICE_WISE]
+                        elif signal_filter == "Time-Wise Only":
+                            active = [z for z in active if z.correction_type == CorrectionType.TIME_WISE]
+                            zones = [z for z in zones if z.correction_type == CorrectionType.TIME_WISE]
+                            active_signals = [s for s in active_signals if s.correction_type == CorrectionType.TIME_WISE]
+                        elif signal_filter == "Strong Only":
+                            active = [z for z in active if z.signal_strength == "Strong"]
+                            active_signals = [s for s, z in zip(active_signals, active)] if len(active_signals) == len(active) else active_signals
 
-        progress.empty()
-        st.session_state.scan_results = results
+                        results.append({
+                            "symbol": symbol,
+                            "df": df,
+                            "signals": signals,
+                            "active_signals": active_signals,
+                            "zones": zones,
+                            "active_zones": active,
+                            "total_signals": len(signals),
+                            "active_count": len(active),
+                        })
+                except Exception as e:
+                    pass  # skip failed symbols
+
+            progress.empty()
+            st.session_state.scan_results = results
+
+            # ── Auto paper trade if enabled ──
+            if st.session_state.auto_trade_enabled and results:
+                auto_traded = []
+                portfolio = st.session_state.paper_trader.get_portfolio()
+                # Get existing open position symbols to avoid duplicates
+                existing_symbols = {p.symbol for p in portfolio.positions}
+
+                for r in results:
+                    for zone in r["active_zones"]:
+                        if zone.symbol in existing_symbols:
+                            continue  # skip if already holding
+                        try:
+                            order = st.session_state.paper_trader.place_order(zone)
+                            auto_traded.append(f"{zone.symbol} ({order.quantity} shares @ ₹{order.price:,.2f})")
+                            existing_symbols.add(zone.symbol)
+                        except Exception:
+                            pass  # insufficient funds etc.
+
+                if auto_traded:
+                    st.success(f"Auto paper traded {len(auto_traded)} positions: " + ", ".join(auto_traded))
+                elif any(r["active_count"] > 0 for r in results):
+                    st.info("All active zone stocks already in portfolio or insufficient funds.")
+
+    with scan_col2:
+        st.session_state.auto_trade_enabled = st.toggle(
+            "Auto Paper Trade",
+            value=st.session_state.auto_trade_enabled,
+            help="Automatically place paper trades for all active zones when scanning. Skips stocks already in portfolio.",
+        )
 
     # Display results
     if st.session_state.scan_results:
@@ -305,47 +670,144 @@ def page_scanner():
         c3.metric("Total Signals", total_signals)
         c4.metric("Active Zones", active_signals)
 
-        # Active entry zones table
+        # ── One-click Trade All button ──
+        active_results = [r for r in results if r["active_count"] > 0]
+        if active_results and not st.session_state.auto_trade_enabled:
+            portfolio = st.session_state.paper_trader.get_portfolio()
+            existing_symbols = {p.symbol for p in portfolio.positions}
+            tradeable_zones = []
+            for r in active_results:
+                for zone in r["active_zones"]:
+                    if zone.symbol not in existing_symbols:
+                        tradeable_zones.append(zone)
+
+            if tradeable_zones:
+                st.markdown("---")
+                trade_col1, trade_col2 = st.columns([3, 1])
+                with trade_col1:
+                    st.markdown(f"**{len(tradeable_zones)} new trade(s) available** — stocks not already in portfolio")
+                with trade_col2:
+                    if st.button(f"Paper Trade All ({len(tradeable_zones)})", type="primary", use_container_width=True):
+                        traded = []
+                        for zone in tradeable_zones:
+                            try:
+                                order = st.session_state.paper_trader.place_order(zone)
+                                traded.append(f"{zone.symbol}")
+                            except Exception:
+                                pass
+                        if traded:
+                            st.success(f"Placed {len(traded)} paper trades: {', '.join(traded)}")
+                            st.rerun()
+
+        # Active entry zones with detailed dropdown
         if any(r["active_count"] > 0 for r in results):
             st.subheader("Active Entry Zones (Recent)")
+
             for r in results:
+                # Match active zones to their signals
+                active_zone_signals = []
                 for zone in r["active_zones"]:
+                    matching_signal = None
+                    for sig in r["signals"]:
+                        if sig.date == zone.date and sig.correction_type == zone.correction_type:
+                            matching_signal = sig
+                            break
+                    active_zone_signals.append((zone, matching_signal))
+
+                for zone, signal in active_zone_signals:
+                    ctype_label = zone.correction_type.name.replace("_", "-")
+                    strength_icon = {"Strong": "🟢", "Normal": "🔵", "Weak": "🟡"}.get(zone.signal_strength, "⚪")
+
                     with st.expander(
-                        f"{'🟢' if zone.signal_strength == 'Strong' else '🔵'} "
-                        f"{zone.symbol} — {zone.correction_type.name.replace('_', '-')} "
+                        f"{strength_icon} **{zone.symbol}** — {ctype_label} "
                         f"| Entry: ₹{zone.entry_ideal:,.2f} | SL: ₹{zone.stop_loss:,.2f} "
-                        f"| Strength: {zone.signal_strength}"
+                        f"| T2: ₹{zone.target_2r:,.2f} | Strength: {zone.signal_strength}"
                     ):
-                        col_a, col_b = st.columns([2, 1])
+                        # ── Tab layout inside expander ──
+                        tab_chart, tab_why, tab_trade = st.tabs(["Technical Chart", "Why This Stock?", "Trade Setup"])
 
-                        with col_a:
-                            fig = plot_candlestick_with_zones(r["df"].tail(120), [zone], zone.symbol)
-                            st.plotly_chart(fig, use_container_width=True)
+                        with tab_chart:
+                            if signal is not None:
+                                fig = plot_detailed_analysis_chart(r["df"].copy(), zone, signal, zone.symbol)
+                                st.plotly_chart(fig, use_container_width=True, config={
+                                    "modeBarButtonsToAdd": [
+                                        "drawline", "drawcircle", "drawrect",
+                                        "drawopenpath", "eraseshape",
+                                    ],
+                                    "displayModeBar": True,
+                                    "scrollZoom": True,
+                                })
+                                st.caption("Use the drawing tools in the toolbar to annotate the chart (line, rectangle, circle, freehand).")
+                            else:
+                                fig = plot_candlestick_with_zones(r["df"].tail(120), [zone], zone.symbol)
+                                st.plotly_chart(fig, use_container_width=True)
 
-                        with col_b:
-                            st.markdown(f"""
+                        with tab_why:
+                            if signal is not None:
+                                rationale = build_signal_rationale(zone, signal, r["df"])
+
+                                st.markdown(f"### {rationale['correction_type']}")
+                                st.markdown("---")
+
+                                st.markdown("#### Detection Rules Satisfied")
+                                for rule in rationale["rules_satisfied"]:
+                                    st.markdown(f"- {rule}")
+
+                                st.markdown("#### Entry Trigger Logic")
+                                for logic in rationale["entry_logic"]:
+                                    st.markdown(f"- {logic}")
+
+                                st.markdown("#### Target Calculation")
+                                for target in rationale["target_logic"]:
+                                    st.markdown(f"- {target}")
+
+                                st.markdown("#### Risk Assessment")
+                                for risk_item in rationale["risk_assessment"]:
+                                    st.markdown(f"- {risk_item}")
+                            else:
+                                st.info("Detailed signal data not available for this zone.")
+
+                        with tab_trade:
+                            tc1, tc2 = st.columns([1, 1])
+
+                            with tc1:
+                                st.markdown(f"""
 **Entry Zone**
-- Buy: ₹{zone.entry_low:,.2f} — ₹{zone.entry_high:,.2f}
-- Ideal: **₹{zone.entry_ideal:,.2f}**
+- Buy Range: ₹{zone.entry_low:,.2f} — ₹{zone.entry_high:,.2f}
+- Ideal Entry: **₹{zone.entry_ideal:,.2f}**
 - Stop Loss: ₹{zone.stop_loss:,.2f}
 - Risk/Share: ₹{zone.risk_per_share:,.2f}
 
 **Targets**
-- T1 (1R): ₹{zone.target_1r:,.2f}
-- T1.5: ₹{zone.target_1_5r:,.2f}
-- T2 (2R): ₹{zone.target_2r:,.2f}
-- T3 (3R): ₹{zone.target_3r:,.2f}
-
-**Position Sizing** (₹1L, 2% risk)
-- Qty: {zone.position_size(100_000)} shares
-- Investment: ₹{zone.investment_amount(100_000):,.2f}
+| Target | Price | R:R |
+|--------|-------|-----|
+| T1 (1R) | ₹{zone.target_1r:,.2f} | 1:1 |
+| T1.5 | ₹{zone.target_1_5r:,.2f} | 1.5:1 |
+| T2 (2R) | ₹{zone.target_2r:,.2f} | 2:1 |
+| T3 (3R) | ₹{zone.target_3r:,.2f} | 3:1 |
 """)
-                            if st.button(f"Paper Trade {zone.symbol}", key=f"pt_{zone.symbol}_{zone.date}"):
-                                try:
-                                    order = st.session_state.paper_trader.place_order(zone)
-                                    st.success(f"Paper order placed: {order.quantity} shares of {zone.symbol} @ ₹{order.price:,.2f}")
-                                except Exception as e:
-                                    st.error(str(e))
+
+                            with tc2:
+                                p = st.session_state.paper_trader.get_portfolio()
+                                st.markdown(f"""
+**Position Sizing** (2% risk)
+- Available Cash: ₹{p.cash:,.0f}
+- Qty: **{zone.position_size(p.cash)} shares**
+- Investment: ₹{zone.investment_amount(p.cash):,.2f}
+- Max Loss: ₹{zone.potential_loss(p.cash):,.2f}
+- Profit @T1: ₹{zone.potential_profit_1r(p.cash):,.2f}
+""")
+                                existing = {pos.symbol for pos in p.positions}
+                                if zone.symbol in existing:
+                                    st.warning(f"Already holding {zone.symbol}")
+                                else:
+                                    if st.button(f"Paper Trade {zone.symbol}", key=f"pt_{zone.symbol}_{zone.date}", type="primary", use_container_width=True):
+                                        try:
+                                            order = st.session_state.paper_trader.place_order(zone)
+                                            st.success(f"Placed: {order.quantity} shares of {zone.symbol} @ ₹{order.price:,.2f}")
+                                            st.rerun()
+                                        except Exception as e:
+                                            st.error(str(e))
 
         # All signals table
         st.subheader("All Detected Signals")
@@ -482,15 +944,73 @@ def page_backtest():
                 st.error(f"Error: {e}")
 
 
+def _refresh_live_prices(trader: PaperTrader) -> dict[str, float]:
+    """Fetch live prices for all open positions. Returns {symbol: price}."""
+    portfolio = trader.get_portfolio()
+    prices = {}
+    for pos in portfolio.positions:
+        try:
+            quote = get_live_quote(pos.symbol)
+            price = quote.get("price", 0)
+            if price > 0:
+                prices[pos.symbol] = price
+        except Exception:
+            pass
+    if prices:
+        trader.update_prices(prices)
+        trader.log_equity()
+    return prices
+
+
 def page_paper_trading():
     st.header("Paper Trading")
     st.caption("Simulate real trading with virtual capital")
 
     trader = st.session_state.paper_trader
+
+    # ── Live Refresh Controls ──
+    refresh_col1, refresh_col2, refresh_col3 = st.columns([2, 1, 1])
+    with refresh_col1:
+        auto_refresh = st.toggle(
+            "Live Tracking (Auto-refresh prices)",
+            value=st.session_state.live_refresh_active,
+            help="Automatically refresh live prices every 60 seconds. Uses yfinance live quotes.",
+        )
+        st.session_state.live_refresh_active = auto_refresh
+
+    with refresh_col2:
+        refresh_interval = st.selectbox("Refresh interval", ["30s", "60s", "120s", "300s"], index=1, key="refresh_interval")
+        interval_sec = int(refresh_interval.replace("s", ""))
+
+    with refresh_col3:
+        manual_refresh = st.button("Refresh Now", type="primary", use_container_width=True)
+
+    # Perform manual refresh
+    if manual_refresh:
+        with st.spinner("Fetching live prices..."):
+            prices = _refresh_live_prices(trader)
+            if prices:
+                st.success(f"Updated {len(prices)} position(s) with live prices")
+            else:
+                st.info("No open positions to update or prices unavailable")
+
+    # Auto-refresh: use st.empty and auto_refresh fragment
+    if auto_refresh:
+        portfolio = trader.get_portfolio()
+        if portfolio.positions:
+            st.info(f"Live tracking ON — prices refresh every {interval_sec}s. Last update: {pd.Timestamp.now().strftime('%H:%M:%S')}")
+            # Use streamlit auto-rerun for live tracking
+            time.sleep(0.1)  # small delay to avoid blocking
+            _auto_refresh_placeholder = st.empty()
+        else:
+            st.info("Live tracking ON — will activate once you have open positions.")
+
+    # Reload portfolio after any refresh
     portfolio = trader.get_portfolio()
 
     # Portfolio overview
     c1, c2, c3, c4, c5 = st.columns(5)
+    total_pnl_color = "normal" if portfolio.total_pnl == 0 else ("off" if portfolio.total_pnl < 0 else "normal")
     c1.metric("Total Value", f"₹{portfolio.total_value:,.0f}", f"{portfolio.total_pnl_pct:+.1f}%")
     c2.metric("Cash", f"₹{portfolio.cash:,.0f}")
     c3.metric("Invested", f"₹{portfolio.invested_value:,.0f}")
@@ -502,51 +1022,74 @@ def page_paper_trading():
 
     with tab1:
         if portfolio.positions:
-            pos_data = []
+            # ── Live position cards with progress bars ──
             for pos in portfolio.positions:
-                pos_data.append({
-                    "ID": pos.id,
-                    "Symbol": pos.symbol,
-                    "Qty": pos.quantity,
-                    "Entry (₹)": f"{pos.entry_price:,.2f}",
-                    "CMP (₹)": f"{pos.current_price:,.2f}",
-                    "SL (₹)": f"{pos.stop_loss:,.2f}",
-                    "T1 (₹)": f"{pos.target_1r:,.2f}",
-                    "T2 (₹)": f"{pos.target_2r:,.2f}",
-                    "P&L (₹)": f"{pos.pnl:,.2f}",
-                    "P&L %": f"{pos.pnl_pct:+.1f}%",
-                    "Type": pos.correction_type.replace("_", "-"),
-                })
-            st.dataframe(pd.DataFrame(pos_data), use_container_width=True, hide_index=True)
-
-            # Close position manually
-            st.subheader("Close Position")
-            pos_ids = [p.id for p in portfolio.positions]
-            pos_to_close = st.selectbox("Select Position", pos_ids, format_func=lambda x: f"ID: {x} — {next((p.symbol for p in portfolio.positions if p.id == x), '')}")
-            close_price = st.number_input("Exit Price (₹)", value=0.0, step=0.5)
-
-            if st.button("Close Position"):
-                if close_price > 0:
-                    trader.close_position_manual(pos_to_close, close_price)
-                    st.success("Position closed!")
-                    st.rerun()
+                # Calculate position progress toward target / stop loss
+                total_range = pos.target_2r - pos.stop_loss
+                if total_range > 0:
+                    progress_pct = (pos.current_price - pos.stop_loss) / total_range
+                    progress_pct = max(0.0, min(1.0, progress_pct))
                 else:
-                    st.warning("Enter a valid exit price")
+                    progress_pct = 0.5
 
-            # Update prices
-            if st.button("Refresh Prices"):
-                prices = {}
+                # Determine color based on P&L
+                pnl_color = "#4CAF50" if pos.pnl >= 0 else "#F44336"
+                status_icon = "📈" if pos.pnl >= 0 else "📉"
+
+                with st.container():
+                    pc1, pc2, pc3, pc4, pc5, pc6 = st.columns([1.5, 1, 1, 1, 1.5, 1])
+                    with pc1:
+                        st.markdown(f"**{status_icon} {pos.symbol}**")
+                        st.caption(f"{pos.correction_type.replace('_', '-')} | Qty: {pos.quantity}")
+                    with pc2:
+                        st.metric("Entry", f"₹{pos.entry_price:,.1f}")
+                    with pc3:
+                        delta = f"{pos.pnl_pct:+.1f}%" if pos.current_price != pos.entry_price else None
+                        st.metric("CMP", f"₹{pos.current_price:,.1f}", delta)
+                    with pc4:
+                        st.metric("P&L", f"₹{pos.pnl:,.0f}", f"{pos.pnl_pct:+.1f}%")
+                    with pc5:
+                        # Progress bar: SL ← current → T2
+                        st.caption(f"SL: ₹{pos.stop_loss:,.0f} → T2: ₹{pos.target_2r:,.0f}")
+                        st.progress(progress_pct)
+                    with pc6:
+                        if st.button("Close", key=f"close_live_{pos.id}", use_container_width=True):
+                            try:
+                                live_price = pos.current_price
+                                try:
+                                    quote = get_live_quote(pos.symbol)
+                                    live_price = quote.get("price", pos.current_price) or pos.current_price
+                                except Exception:
+                                    pass
+                                trader.close_position_manual(pos.id, live_price)
+                                st.success(f"Closed {pos.symbol} @ ₹{live_price:,.2f}")
+                                st.rerun()
+                            except Exception as e:
+                                st.error(str(e))
+
+                    st.markdown("---")
+
+            # Position summary table (collapsible)
+            with st.expander("Detailed Position Table"):
+                pos_data = []
                 for pos in portfolio.positions:
-                    try:
-                        quote = get_live_quote(pos.symbol)
-                        prices[pos.symbol] = quote["price"]
-                    except Exception:
-                        pass
-                if prices:
-                    trader.update_prices(prices)
-                    trader.log_equity()
-                    st.success("Prices updated!")
-                    st.rerun()
+                    pos_data.append({
+                        "ID": pos.id,
+                        "Symbol": pos.symbol,
+                        "Qty": pos.quantity,
+                        "Entry (₹)": f"{pos.entry_price:,.2f}",
+                        "CMP (₹)": f"{pos.current_price:,.2f}",
+                        "SL (₹)": f"{pos.stop_loss:,.2f}",
+                        "T1 (₹)": f"{pos.target_1r:,.2f}",
+                        "T2 (₹)": f"{pos.target_2r:,.2f}",
+                        "T3 (₹)": f"{pos.target_3r:,.2f}",
+                        "P&L (₹)": f"{pos.pnl:,.2f}",
+                        "P&L %": f"{pos.pnl_pct:+.1f}%",
+                        "Type": pos.correction_type.replace("_", "-"),
+                        "Opened": pos.opened_at[:10] if pos.opened_at else "—",
+                    })
+                st.dataframe(pd.DataFrame(pos_data), use_container_width=True, hide_index=True)
+
         else:
             st.info("No open positions. Use the Scanner to find entry zones and place paper trades.")
 
@@ -630,7 +1173,14 @@ def page_paper_trading():
     st.markdown("---")
     if st.button("Reset Paper Trading", type="secondary"):
         trader.reset(capital=100_000)
+        st.session_state.live_refresh_active = False
         st.success("Paper trading reset to ₹1,00,000")
+        st.rerun()
+
+    # ── Auto-refresh trigger at bottom of page ──
+    if auto_refresh and portfolio.positions:
+        time.sleep(interval_sec)
+        _refresh_live_prices(trader)
         st.rerun()
 
 
